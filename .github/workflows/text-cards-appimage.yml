@@ -3,6 +3,7 @@ name: Editable text cards AppImage
 on:
   push:
     branches: [feature/editable-text-cards]
+    tags: ['editable-text-cards-mint-*']
 
 permissions:
   contents: read
@@ -39,8 +40,13 @@ jobs:
       - name: Package and verify the AppImage
         run: |
           version="$(awk '$1 == "VERSION" { print $2; exit }' CMakeLists.txt)"
+          build_id="${GITHUB_SHA:0:8}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^editable-text-cards-mint-([0-9]+)$ ]]
+            build_id="${BASH_REMATCH[1]}"
+          fi
           bash ops/scripts/package-appimage.sh --build-dir build \
-            --version "${version}-text-cards.${GITHUB_SHA:0:8}"
+            --version "${version}-text-cards.${build_id}"
           (cd build/dist && sha256sum --check ./*.AppImage.sha256)
       - name: Open a PDF, edit notes, save and reopen using the AppImage
         env:
@@ -55,3 +61,41 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 30
+
+  prerelease:
+    name: Attach the verified AppImage to the test tag
+    needs: package
+    if: github.repository == 'unalcubic-m/FluidCorePDF' && startsWith(github.ref, 'refs/tags/editable-text-cards-mint-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: FluidCore-text-cards-x86_64
+      - name: Publish the test build on the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check ./*.AppImage.sha256
+          cat > notes.md <<'NOTES'
+          Download the **.AppImage** from Assets. In Nemo, open its **Properties → Permissions**,
+          allow execution as a program, then double-click. No compilation or installation is needed.
+
+          If FUSE is unavailable, open a terminal in the download folder and run
+          `./FluidCore-*-x86_64.AppImage --appimage-extract-and-run`.
+
+          Press **T**, click the canvas and type. **Ctrl+Enter** commits the note.
+          Use **A** to link it to a crop and **Ctrl+S** to save. Use a copy of existing
+          projects since older builds can discard notes when saving.
+
+          Built on Ubuntu 24.04 for Linux Mint 22.x Cinnamon x86_64. Tested under Xvfb,
+          including PDF extraction, note editing, clipboard paste and save/reopen.
+          NOTES
+          printf '\n[Source and testing guide](%s/%s/blob/%s/docs/editable-text-cards.md)\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false --notes-file notes.md \
+            --title "Editable text cards · Linux Mint 22.3 x86_64 · Test build ${GITHUB_REF_NAME##*-}" \
+            ./*.AppImage ./*.AppImage.sha256
