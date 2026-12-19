@@ -75,6 +75,14 @@ Annotate directly on the PDF document with a high-precision vector inking engine
 ### 3. Infinite 2D Synthesis Canvas & Freehand Stylus Notes
 Drag text excerpts, equations, or visual image crops from your documents onto an unbounded 2D canvas backed by an $O(\log N)$ R*-tree spatial index. Sketch freehand diagrams, write stylus notes, and cluster thoughts naturally with multi-digitizer palm rejection profiles (Wacom EMR/AES, Microsoft Surface, HP MPP).
 
+#### Editable text cards (source build)
+
+Press **T**, click empty canvas space and start typing, even without a PDF open. Paste a plain-text explanation with **Ctrl+V**, then use **A** to link it to a figure or passage. Double-click a note with **Select** to keep editing after reopening the project.
+
+[Read the text card guide, Mint build instructions and test checklist](docs/editable-text-cards.md)
+
+![Personal notes linked to an extracted figure and paragraph](Images/Editable_Text_Cards.png)
+
 ![Stylus Support and Freehand Vector Notes on Infinite Canvas](Images/Stylus_support_and_annotation_on_infinite_canvas.png)
 *Infinite 2D workspace with freehand stylus sketches, handwritten notes, and excerpt cards organized in 2D space.*
 
@@ -89,7 +97,7 @@ Drag excerpt cards near each other ($16\text{pt}$ magnetic proximity threshold) 
 ---
 
 ### 5. Relational Ink Connectors & Bi-Directional Anchors
-Draw connecting lines between excerpt cards using the connector tool (`Alt+6` / `F6` / `A` / `L`) to establish persistent Bezier relational links (`GraphEdge`) that automatically route around obstacles. Every card retains an active anchor to its exact document location: click `↗ Anchor` to glide the camera to the source passage in the PDF, and click `↶ Return` to instantly return to your thought on the canvas.
+Draw connecting lines between excerpt cards using the connector tool (`Alt+6` / `F6` / `A` / `L`) to establish persistent Bezier relational links (`GraphEdge`) that automatically route around obstacles. Each PDF excerpt retains an active anchor to its exact document location: click `↗ Anchor` to glide the camera to the source passage in the PDF, and click `↶ Return` to instantly return to your thought on the canvas.
 
 ![Relational Bezier Ink Connectors and Bi-directional Anchors](Images/link_feature.png)
 *Relational Bezier connector lines linking related excerpt cards with bi-directional navigation anchors.*
@@ -111,6 +119,7 @@ FluidCore provides full keyboard and mouse equivalents for all touch gestures:
 | Shortcut | Tool | Description |
 | :--- | :--- | :--- |
 | `S` / `<Alt>4` / `F4` | **Select / Move** | Select, drag, and reorder cards and stacks on the canvas |
+| `T` | **Text** | Click empty canvas space to write a personal note |
 | `P` / `B` / `<Alt>1` / `F1` | **Pen** | Draw stabilized freehand vector ink annotations |
 | `H` / `<Alt>2` / `F2` | **Highlighter** | Translucent vector highlight overlay |
 | `E` / `<Alt>3` / `F3` | **Eraser** | Accurate two-phase whole-stroke eraser with live hover preview |
@@ -132,8 +141,12 @@ FluidCore provides full keyboard and mouse equivalents for all touch gestures:
 | **`Space` (Hold)** | **Temporarily open/peek minimap** radar overlay while held; dismisses on release |
 | `Space + Drag` / Middle Drag | Pan infinite canvas |
 | `Ctrl + M` | Toggle persistent minimap radar overlay on/off |
-| `Ctrl + V` | **Paste image from clipboard** directly into canvas as an aspect-ratio-locked excerpt card |
-| **Drag & Drop** | Drop raster image files (PNG, JPG, WEBP, BMP, etc.) directly onto canvas to embed |
+| `Ctrl + V` | Paste plain text as a personal note, or an image if there is no usable text. While editing, paste into the current note |
+| Double-click a note with Select | Edit the note in place |
+| `Enter` / `Ctrl + Enter` / `Esc` | Insert a line break / commit the edit / cancel the edit |
+| `Ctrl + D` | Duplicate a selected note with a new ID and no links |
+| `Delete` / `Backspace` | Remove a selected card and its links outside the editor |
+| **Drag & Drop** | Drop external text as a personal note, PDF excerpts with their anchors, or raster images as cards |
 | `Ctrl + +` / `Ctrl + =` / Keypad `+` | Zoom in (canvas capped at 200%) |
 | `Ctrl + -` / Keypad `-` | Zoom out (canvas down to 10%) |
 | `Ctrl + 0` | Reset canvas camera zoom to 100% |
@@ -146,9 +159,9 @@ FluidCore provides full keyboard and mouse equivalents for all touch gestures:
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl + N` | Create new `.ltproj` project |
-| `Ctrl + O` | Open existing `.ltproj` project bundle |
+| `Ctrl + O` | Open a PDF document |
+| `Ctrl + Shift + O` | Open an existing `.ltproj` project folder |
 | `Ctrl + S` | Save current project state (atomic SQLite commit with rollback protection) |
-| `Ctrl + Shift + S` | Save As new project bundle |
 | `Ctrl + E` | Open multi-format export dialog (Flattened PDF / Markdown) |
 | `Ctrl + C` | Copy selected text (preserves reading order & page metadata) |
 | `Ctrl + Z` | Undo last action |
@@ -181,6 +194,9 @@ powershell -ExecutionPolicy Bypass -File ops/scripts/package-windows.ps1 -BuildI
 ```
 
 ### Linux Build (Ubuntu / Debian / Arch / Fedora)
+
+For a Debug build with clipboard and editor tests on Linux Mint, see [Testing editable text cards](docs/editable-text-cards.md#build-and-test-on-linux-mint).
+
 ```bash
 # 1. Install dependencies (Ubuntu/Debian)
 sudo apt-get update && sudo apt-get install -y \
