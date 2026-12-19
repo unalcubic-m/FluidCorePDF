@@ -8,6 +8,8 @@
 #include "workspace/CardLayoutEngine.h"
 #include "workspace/CardStackNode.h"
 #include "workspace/ExcerptCardNode.h"
+#include "workspace/NoteLayout.h"
+#include "workspace/RasterImage.h"
 #include "workspace/WorkspaceInteraction.h"
 
 #include <algorithm>
@@ -30,18 +32,6 @@ namespace {
 // group so round caps, joins, and the antialiased edge are never cut. Antialiasing is
 // a screen-space phenomenon, so callers convert to world units by dividing by the zoom.
 constexpr double kAAMarginDevicePx = 4.0;
-
-bool isRasterImageDoc(const std::string& docId) {
-    std::string lower = docId;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    if (lower.ends_with(".pdf") || lower.ends_with(".xopp")) {
-        return false;
-    }
-    return lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
-           lower.ends_with(".bmp") || lower.ends_with(".webp") || lower.ends_with(".gif") ||
-           lower.ends_with(".tiff") || lower.ends_with(".ico");
-}
 
 static std::unordered_set<CropIdentity, CropIdentityHash> s_visibleFramePinnedCrops;
 } // namespace
@@ -373,6 +363,10 @@ void WorkspaceRenderer::drawExcerptCard(cairo_t* cr, const WorkspaceState& state
                                         ExcerptTileCache* tileCache, double sx, double sy,
                                         double sw, double sh) {
     const auto* excerpt = dynamic_cast<const FluidCore::ExcerptCardNode*>(node);
+    const bool isNote = excerpt && excerpt->isNote();
+    if (isNote && state.editingNoteId == excerpt->id())
+        return; // Replaced by the native editor until the user commits or cancels.
+
     const double zoom = state.viewport.zoom;
     const double radius = 8.0 * zoom;
     const bool isSelected =
@@ -399,13 +393,18 @@ void WorkspaceRenderer::drawExcerptCard(cairo_t* cr, const WorkspaceState& state
     drawRoundedRect(cr, sx, sy + 1.0 * zoom, sw, sh, radius);
     cairo_fill(cr);
 
-    // 2. Card background container
+    // 2. Card background and border. Notes use the whole surface for text.
     drawRoundedRect(cr, sx, sy, sw, sh, radius);
-    cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
-    cairo_fill_preserve(cr);
-
-    // 3. Card border
-    cairo_set_source_rgba(cr, 0.82, 0.86, 0.92, 0.95);
+    if (isNote) {
+        const auto color = excerpt->color();
+        cairo_set_source_rgb(cr, color.r / 255.0, color.g / 255.0, color.b / 255.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.12, 0.17, 0.24, 0.2);
+    } else {
+        cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 0.82, 0.86, 0.92, 0.95);
+    }
     cairo_set_line_width(cr, std::max(1.0, 1.0 * zoom));
     cairo_stroke(cr);
 
@@ -415,23 +414,25 @@ void WorkspaceRenderer::drawExcerptCard(cairo_t* cr, const WorkspaceState& state
 
     const double headerH = std::min(28.0 * zoom, sh * 0.35);
 
-    // 4. Header background bar
-    cairo_rectangle(cr, sx, sy, sw, headerH);
-    cairo_set_source_rgb(cr, 0.965, 0.975, 0.99);
-    cairo_fill(cr);
+    if (!isNote) {
+        // 4. Header background bar
+        cairo_rectangle(cr, sx, sy, sw, headerH);
+        cairo_set_source_rgb(cr, 0.965, 0.975, 0.99);
+        cairo_fill(cr);
 
-    // Header divider line
-    cairo_move_to(cr, sx, sy + headerH);
-    cairo_line_to(cr, sx + sw, sy + headerH);
-    cairo_set_source_rgba(cr, 0.88, 0.91, 0.95, 0.9);
-    cairo_set_line_width(cr, std::max(0.75, 0.85 * zoom));
-    cairo_stroke(cr);
+        // Header divider line
+        cairo_move_to(cr, sx, sy + headerH);
+        cairo_line_to(cr, sx + sw, sy + headerH);
+        cairo_set_source_rgba(cr, 0.88, 0.91, 0.95, 0.9);
+        cairo_set_line_width(cr, std::max(0.75, 0.85 * zoom));
+        cairo_stroke(cr);
+    }
 
     const double anchorW = 16.0 * zoom;
     const bool isHovered = (excerpt && excerpt->id() == state.hoveredAnchorCardId);
 
     // 5. Left Anchor bar with clickable arrow indicator
-    if (excerpt) {
+    if (excerpt && !isNote) {
         const auto col = excerpt->color();
         // Anchor bar background
         cairo_rectangle(cr, sx, sy, anchorW, sh);
@@ -474,7 +475,7 @@ void WorkspaceRenderer::drawExcerptCard(cairo_t* cr, const WorkspaceState& state
         }
     }
 
-    if (zoom >= 0.2) {
+    if (!isNote && zoom >= 0.2) {
         std::string docLabel = "Document";
         size_t pageNum = 1;
         if (excerpt) {
@@ -526,7 +527,16 @@ void WorkspaceRenderer::drawExcerptCard(cairo_t* cr, const WorkspaceState& state
     drawSearchAura(cr, state, node, sx, sy, sw, sh, radius);
 
     // Body Content Rendering
-    if (excerpt) {
+    if (isNote) {
+        const auto color = excerpt->color();
+        if (0.299 * color.r + 0.587 * color.g + 0.114 * color.b > 145.0)
+            cairo_set_source_rgb(cr, 0.125, 0.169, 0.235);
+        else
+            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+        cairo_translate(cr, sx, sy);
+        cairo_scale(cr, zoom, zoom);
+        state.noteLayouts.draw(cr, excerpt->id(), excerpt->textSnippet(), excerpt->bounds().w);
+    } else if (excerpt) {
         if (excerpt->isImageExcerpt()) {
             const auto screenBody = FluidCore::CardLayoutEngine::cardImageBodyScreenRect(
                 excerpt->bounds(), state.viewport.originX, state.viewport.originY, zoom);
@@ -1212,6 +1222,8 @@ void WorkspaceRenderer::draw(cairo_t* cr, const WorkspaceState& state, FluidCore
             drawGenericNode(cr, state, node, sx, sy, sw, sh);
         }
     }
+
+    state.noteLayouts.endFrame();
 
     // The camera transform is pushed onto the cairo context rather than baked into the
     // point coordinates. Doing it here removes a screen of hand-rolled

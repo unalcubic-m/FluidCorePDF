@@ -703,8 +703,8 @@ gboolean InkOverlay::onButtonPress(GdkEventButton* event) {
         m_dragStartPageIndex = i;
         m_dragStartPoint = {xp, yp};
 
-        m_textSelectionService.updateLiveDrag(pages, i, m_dragStartPoint, i, {xp, yp},
-                                              m_selectionState);
+        m_textSelectionService.updateLiveDrag(m_pane.document(), pages, i, m_dragStartPoint, i,
+                                              {xp, yp}, m_selectionState);
         invalidateSelection(m_selectionState);
         return TRUE;
     }
@@ -870,8 +870,9 @@ gboolean InkOverlay::onMotionNotify(GdkEventMotion* event) {
         const double yp = std::clamp(docY - layout.y, 0.0, layout.height);
 
         FluidCore::MultiPageSelectionState oldState = m_selectionState;
-        m_textSelectionService.updateLiveDrag(pages, m_dragStartPageIndex, m_dragStartPoint,
-                                              currPage, {xp, yp}, m_selectionState);
+        m_textSelectionService.updateLiveDrag(m_pane.document(), pages, m_dragStartPageIndex,
+                                              m_dragStartPoint, currPage, {xp, yp},
+                                              m_selectionState);
 
         invalidateSelection(oldState);
         invalidateSelection(m_selectionState);
@@ -971,7 +972,7 @@ gboolean InkOverlay::onButtonRelease(GdkEventButton* event) {
 
     if (m_isSelectingText) {
         m_isSelectingText = false;
-        m_textSelectionService.finalizeSelection(m_pane.pages(), m_selectionState);
+        m_textSelectionService.finalizeSelection(m_pane.document(), m_selectionState);
         if (m_selectionState.fullText.empty()) {
             bool hasLines = false;
             for (const auto& pSel : m_selectionState.pages) {

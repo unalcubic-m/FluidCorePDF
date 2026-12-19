@@ -30,6 +30,8 @@ set(FLUIDCORE_APP_SOURCES
     services/StylusButtonRouter.cpp
     services/TextSelectionService.cpp
     services/ToolManager.cpp
+    workspace/NoteEditor.cpp
+    workspace/NoteLayout.cpp
     workspace/TopToolbarWidget.cpp
     workspace/WorkspaceInteraction.cpp
     workspace/WorkspaceRenderer.cpp
@@ -74,6 +76,36 @@ if(UNIX AND NOT APPLE)
 endif()
 
 if(BUILD_TESTING)
+    add_executable(text_selection_service_test tests/TextSelectionServiceTest.cpp
+                   services/TextSelectionService.cpp)
+    target_include_directories(text_selection_service_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(text_selection_service_test PRIVATE fluidcore PkgConfig::GTK3
+                          PkgConfig::CAIRO PkgConfig::POPPLER_GLIB)
+    add_test(NAME TextSelectionServiceTest COMMAND text_selection_service_test)
+
+    add_executable(note_layout_test tests/NoteLayoutTest.cpp workspace/NoteLayout.cpp)
+    target_include_directories(note_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(note_layout_test PRIVATE PkgConfig::GTK3)
+    add_test(NAME NoteLayoutTest COMMAND note_layout_test)
+
+    find_program(XVFB_RUN xvfb-run)
+    if(XVFB_RUN)
+        add_executable(note_editor_test tests/NoteEditorTest.cpp workspace/NoteEditor.cpp
+                       workspace/NoteLayout.cpp workspace/WorkspaceInteraction.cpp
+                       services/StrokeStabilizer.cpp)
+        target_include_directories(note_editor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(note_editor_test PRIVATE fluidcore PkgConfig::GTK3 PkgConfig::POPPLER_GLIB)
+        foreach(scale IN ITEMS 1 2)
+            add_test(NAME NoteEditorTest_${scale}x
+                     COMMAND ${XVFB_RUN} -a -s "-screen 0 1600x1200x24" $<TARGET_FILE:note_editor_test>)
+            set_tests_properties(NoteEditorTest_${scale}x PROPERTIES
+                                 ENVIRONMENT "GDK_BACKEND=x11;GDK_SCALE=${scale}")
+        endforeach()
+        add_test(NAME NoteClipboardTest
+                 COMMAND ${XVFB_RUN} -a $<TARGET_FILE:workspace_interaction_test> --clipboard)
+        set_tests_properties(NoteClipboardTest PROPERTIES ENVIRONMENT "GDK_BACKEND=x11")
+    endif()
+
     add_executable(damage_rect_test tests/DamageRectTest.cpp)
     target_include_directories(damage_rect_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     if(MSVC)
@@ -192,7 +224,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME ExcerptTileCacheTest COMMAND excerpt_tile_cache_test)
 
-    add_executable(workspace_interaction_test tests/WorkspaceInteractionTest.cpp workspace/WorkspaceInteraction.cpp services/StrokeStabilizer.cpp)
+    add_executable(workspace_interaction_test tests/WorkspaceInteractionTest.cpp workspace/WorkspaceInteraction.cpp workspace/NoteLayout.cpp services/StrokeStabilizer.cpp)
     target_include_directories(workspace_interaction_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(workspace_interaction_test PRIVATE fluidcore PkgConfig::GTK3 PkgConfig::CAIRO PkgConfig::POPPLER_GLIB)
     if(MSVC)
@@ -202,7 +234,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME WorkspaceInteractionTest COMMAND workspace_interaction_test)
 
-    add_executable(crop_drag_crash_test tests/CropDragCrashTest.cpp workspace/WorkspaceRenderer.cpp workspace/WorkspaceInteraction.cpp services/MemoryBudget.cpp services/ExcerptTileCache.cpp services/PdfDocumentService.cpp services/PdfExportService.cpp services/StrokeRenderer.cpp services/StrokeStabilizer.cpp)
+    add_executable(crop_drag_crash_test tests/CropDragCrashTest.cpp workspace/WorkspaceRenderer.cpp workspace/WorkspaceInteraction.cpp workspace/NoteLayout.cpp services/MemoryBudget.cpp services/ExcerptTileCache.cpp services/PdfDocumentService.cpp services/PdfExportService.cpp services/StrokeRenderer.cpp services/StrokeStabilizer.cpp)
     target_include_directories(crop_drag_crash_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(crop_drag_crash_test PRIVATE fluidcore PkgConfig::GTK3 PkgConfig::CAIRO PkgConfig::POPPLER_GLIB)
     if(MSVC)

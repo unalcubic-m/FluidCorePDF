@@ -7,7 +7,7 @@
 
 namespace FluidCoreApp {
 
-enum class Tool { Select, Pen, Highlighter, Eraser, Crop, Connector };
+enum class Tool { Select, Pen, Highlighter, Eraser, Crop, Connector, Text };
 
 struct InkProperties {
     std::uint32_t color = 0x000000;

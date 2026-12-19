@@ -119,6 +119,18 @@ void testToolFromStringAliases() {
     std::cout << "[PASS] testToolFromStringAliases\n";
 }
 
+void testTextTool() {
+    ToolManager tm;
+    tm.setActiveTool(Tool::Highlighter);
+    tm.setActiveToolByName("Text");
+    expect(tm.activeTool() == Tool::Text, "Text tool should accept a mixed-case name");
+    expect(std::string(ToolManager::toolToString(tm.activeTool())) == "text",
+           "Text tool should dispatch the canvas tool name");
+    expect(!ToolManager::isInkingTool(tm.activeTool()), "Text should disable inking controls");
+    expect(tm.lastInkingTool() == Tool::Highlighter, "Text should preserve the last inking tool");
+    std::cout << "[PASS] testTextTool\n";
+}
+
 void testChangeListenerDispatch() {
     ToolManager tm;
     std::vector<Tool> dispatched;
@@ -265,6 +277,7 @@ int main() {
     testExplicitToolOverrideDuringEraser();
     testToggleFromNonInkingTool();
     testToolFromStringAliases();
+    testTextTool();
     testChangeListenerDispatch();
     testInkPropertiesDefaults();
     testPerToolMemory();

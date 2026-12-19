@@ -10,6 +10,8 @@
 #include "workspace/CardStackNode.h"
 #include "workspace/ExcerptCardNode.h"
 #include "workspace/ExcerptPayload.h"
+#include "workspace/NoteEditor.h"
+#include "workspace/NoteLayout.h"
 #include "workspace/WorkspaceInteraction.h"
 #include "workspace/WorkspaceRenderer.h"
 
@@ -21,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 namespace FluidCoreApp {
 
@@ -93,7 +96,14 @@ bool isPointNearCardResizeHandle(const FluidCore::Rectangle& bounds, const Viewp
 } // namespace
 
 WorkspaceView::WorkspaceView(FluidCore::FluidCoreAPI& api) : m_api(api) {
+    m_overlay = gtk_overlay_new();
     m_area = gtk_drawing_area_new();
+    gtk_container_add(GTK_CONTAINER(m_overlay), m_area);
+    g_signal_connect(m_overlay, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+                         auto* self = static_cast<WorkspaceView*>(data);
+                         self->m_editor.reset();
+                         self->m_overlay = nullptr;
+                     }), this);
     g_signal_connect(m_area, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
                          auto* self = static_cast<WorkspaceView*>(data);
                          if (self) {
@@ -142,10 +152,10 @@ WorkspaceView::WorkspaceView(FluidCore::FluidCoreAPI& api) : m_api(api) {
         {const_cast<gchar*>("application/x-fluid-excerpt"), GTK_TARGET_SAME_APP, 0},
         {const_cast<gchar*>("text/uri-list"), 0, 1},
         {const_cast<gchar*>("image/png"), 0, 2},
-        {const_cast<gchar*>("image/jpeg"), 0, 3},
-        {const_cast<gchar*>("text/plain"), 0, 4}};
+        {const_cast<gchar*>("image/jpeg"), 0, 3}};
     gtk_drag_dest_set(m_area, GTK_DEST_DEFAULT_ALL, dropTargets, G_N_ELEMENTS(dropTargets),
                       GDK_ACTION_COPY);
+    gtk_drag_dest_add_text_targets(m_area);
 
     g_signal_connect(m_area, "drag-data-received",
                      G_CALLBACK(WorkspaceView::dragDataReceivedCallback), this);
@@ -154,6 +164,11 @@ WorkspaceView::WorkspaceView(FluidCore::FluidCoreAPI& api) : m_api(api) {
 }
 
 WorkspaceView::~WorkspaceView() {
+    m_editor.reset();
+    if (m_overlay)
+        g_signal_handlers_disconnect_by_data(m_overlay, this);
+    if (m_area)
+        g_signal_handlers_disconnect_by_data(m_area, this);
     cancelInlineStackRename();
 
     if (m_state.animation.zoomSettlingTimerId != 0) {
@@ -168,6 +183,76 @@ WorkspaceView::~WorkspaceView() {
         g_source_remove(m_state.animation.flashTimerId);
         m_state.animation.flashTimerId = 0;
     }
+}
+
+bool WorkspaceView::editorContains(GtkWidget* widget) const {
+    return m_editor && m_editor->contains(widget);
+}
+
+void WorkspaceView::startNote(FluidCore::Point point, const FluidCore::ExcerptCardNode* card) {
+    if (m_onTextToolUsed)
+        m_onTextToolUsed();
+    else
+        setTool("select");
+    m_state.dragSnap = {};
+    m_state.selectedNodeId.reset();
+    m_state.selectedEdgeId.reset();
+    if (m_state.animation.glideTimerId) {
+        g_source_remove(m_state.animation.glideTimerId);
+        m_state.animation.glideTimerId = 0;
+    }
+
+    m_noteOrigin = point;
+    double width = NoteLayout::DefaultWidth;
+    auto color = FluidCore::ExcerptCardNode::kDefaultNoteColor;
+    std::optional<FluidCore::Point> caret;
+    if (card) {
+        const auto b = card->bounds();
+        m_state.editingNoteId = card->id();
+        m_state.selectedNodeId = card->id();
+        m_noteOrigin = {b.x, b.y};
+        caret = FluidCore::Point{(point.x - b.x) * zoom(), (point.y - b.y) * zoom()};
+        width = b.w;
+        color = card->color();
+    }
+    // Reveal the note by moving the camera, preserving the clicked world
+    // position even when the initial editor would cross the pane boundary.
+    auto screen = worldToScreen(m_noteOrigin.x, m_noteOrigin.y);
+    const double height = card ? card->bounds().h : NoteLayout::MinHeight;
+    const double right = gtk_widget_get_allocated_width(m_area) - width * zoom();
+    const double bottom = gtk_widget_get_allocated_height(m_area) - height * zoom();
+    const double x = std::clamp(screen.x, 0.0, std::max(0.0, right));
+    const double y = std::clamp(screen.y, 0.0, std::max(0.0, bottom));
+    panBy(x - screen.x, y - screen.y);
+    m_editor = std::make_unique<NoteEditor>(
+        m_overlay, card ? card->textSnippet() : "", color, zoom(), width, FluidCore::Point{x, y},
+        caret, [this](bool commit) { finishNote(commit); });
+    gtk_widget_queue_draw(m_area);
+}
+
+void WorkspaceView::finishNote(bool commit) {
+    if (!m_editor)
+        return;
+
+    const std::string text = commit ? m_editor->text() : "";
+    m_editor.reset();
+    std::string id = std::exchange(m_state.editingNoteId, {});
+    // An empty draft never enters the model. Clearing an existing note keeps
+    // its last contents and connections; Delete is the explicit removal action.
+    if (WorkspaceInteraction::usableText(text)) {
+        if (id.empty()) {
+            WorkspaceInteraction::insertNote(m_state, m_api, m_noteOrigin, text, &m_undoStack);
+        } else if (auto* engine = dynamic_cast<FluidCore::FluidCoreEngine*>(&m_api)) {
+            const auto* card = dynamic_cast<const FluidCore::ExcerptCardNode*>(m_api.findNode(id));
+            if (card && card->isNote() && text != card->textSnippet()) {
+                m_undoStack.pushAndExecute(std::make_unique<FluidCore::EditNoteCommand>(
+                    engine->workspaceModel(), id, text, NoteLayout::height(text, card->bounds().w),
+                    card->color()));
+            }
+        }
+    }
+    gtk_widget_grab_focus(m_area);
+    gtk_widget_queue_draw(m_area);
 }
 
 bool WorkspaceView::undo() {
@@ -259,6 +344,7 @@ void WorkspaceView::cancelCurrentInteraction() {
 }
 
 void WorkspaceView::notifyModelReloaded() {
+    finishNote(false);
     cancelCurrentInteraction();
     clearSearch();
     m_undoStack.clear();
@@ -646,14 +732,8 @@ void WorkspaceView::deleteSelected() {
 
     if (m_state.selectedNodeId.has_value()) {
         if (engine) {
-            m_undoStack.beginMacro("Delete Node");
-            for (const auto& edgeId : m_api.getConnectedEdges(*m_state.selectedNodeId)) {
-                m_undoStack.pushAndExecute(std::make_unique<FluidCore::RemoveEdgeCommand>(
-                    engine->graphTopology(), edgeId));
-            }
-            m_undoStack.pushAndExecute(std::make_unique<FluidCore::RemoveNodeCommand>(
-                engine->workspaceModel(), *m_state.selectedNodeId));
-            m_undoStack.endMacro();
+            FluidCore::deleteNodeWithEdges(m_undoStack, engine->workspaceModel(),
+                                            engine->graphTopology(), *m_state.selectedNodeId);
         } else {
             m_api.removeNode(*m_state.selectedNodeId);
         }
@@ -810,6 +890,7 @@ void WorkspaceView::cancelInlineStackRename() {
 
 void WorkspaceView::setTool(const std::string& tool) {
     if (m_state.inking.currentTool != tool) {
+        finishNote();
         cancelCurrentInteraction();
         m_state.inking.currentTool = tool;
         if (tool == "eraser") {
@@ -827,7 +908,9 @@ void WorkspaceView::setTool(const std::string& tool) {
             if (win) {
                 GdkDisplay* display = gdk_window_get_display(win);
                 GdkCursor* cursor = nullptr;
-                if (tool == "eraser") {
+                if (tool == "text") {
+                    cursor = gdk_cursor_new_for_display(display, GDK_XTERM);
+                } else if (tool == "eraser") {
                     cursor = gdk_cursor_new_for_display(display, GDK_CROSSHAIR);
                 } else if (tool == "pen" || tool == "highlighter") {
                     cursor = gdk_cursor_new_for_display(display, GDK_PENCIL);
@@ -941,6 +1024,8 @@ void WorkspaceView::onDragLeave(GdkDragContext*, guint) {
 
 void WorkspaceView::onDragDataReceived(GdkDragContext* context, gint x, gint y,
                                        GtkSelectionData* data, guint info, guint time) {
+    finishNote();
+    gtk_widget_grab_focus(m_area);
     WorkspaceInteraction::handleExcerptDrop(m_state, m_api, m_area, context, x, y, data, info, time,
                                             m_onExcerptAdded);
 }
@@ -950,6 +1035,7 @@ void WorkspaceView::draw(cairo_t* cr, int width, int height) {
 }
 
 gboolean WorkspaceView::onScroll(GdkEventScroll* event) {
+    finishNote();
     const double focalX = event->x;
     const double focalY = event->y;
 
@@ -992,6 +1078,8 @@ gboolean WorkspaceView::onScroll(GdkEventScroll* event) {
 }
 
 gboolean WorkspaceView::onButtonPress(GdkEventButton* event) {
+    finishNote();
+    gtk_widget_grab_focus(m_area);
     GdkDevice* dev = gdk_event_get_source_device(reinterpret_cast<GdkEvent*>(event));
     if (!dev) {
         dev = event->device;
@@ -1112,6 +1200,19 @@ gboolean WorkspaceView::onButtonPress(GdkEventButton* event) {
 
         auto visibleNodes = m_api.queryVisibleNodes(viewWorldRect);
 
+        const auto point = screenToWorld(event->x, event->y);
+        if (m_state.inking.currentTool == "text" ||
+            (event->type == GDK_2BUTTON_PRESS && m_state.inking.currentTool == "select")) {
+            const auto* hit = WorkspaceInteraction::hitTestNodeAtWorldPoint(m_api, point);
+            const auto* card = dynamic_cast<const FluidCore::ExcerptCardNode*>(hit);
+            if ((card && card->isNote()) || (!hit && m_state.inking.currentTool == "text")) {
+                startNote(point, card);
+                return TRUE;
+            }
+            if (m_state.inking.currentTool == "text")
+                return TRUE;
+        }
+
         // 1. Check if click hits Stack Chevron button [▼]/[▶]
         for (const auto* node : visibleNodes) {
             if (const auto* stack = dynamic_cast<const FluidCore::CardStackNode*>(node)) {
@@ -1137,9 +1238,11 @@ gboolean WorkspaceView::onButtonPress(GdkEventButton* event) {
         }
 
         // 2. Check if click hits any visible ExcerptCardNode's left anchor bar / arrow
-        if (m_state.viewport.zoom >= 0.2) {
+        if (m_state.viewport.zoom >= 0.2 && m_state.inking.currentTool != "connector") {
             for (const auto* node : visibleNodes) {
                 if (const auto* excerpt = dynamic_cast<const FluidCore::ExcerptCardNode*>(node)) {
+                    if (excerpt->isNote())
+                        continue;
                     const auto anchorRect = FluidCore::CardLayoutEngine::getExcerptAnchorRect(
                         node->bounds(), m_state.viewport.originX, m_state.viewport.originY,
                         m_state.viewport.zoom);
@@ -1160,6 +1263,8 @@ gboolean WorkspaceView::onButtonPress(GdkEventButton* event) {
                         for (const auto& child : stack->children()) {
                             if (const auto* cExcerpt =
                                     dynamic_cast<const FluidCore::ExcerptCardNode*>(child.get())) {
+                                if (cExcerpt->isNote())
+                                    continue;
                                 const auto anchorRect =
                                     FluidCore::CardLayoutEngine::getExcerptAnchorRect(
                                         cExcerpt->bounds(), m_state.viewport.originX,
@@ -1473,8 +1578,7 @@ gboolean WorkspaceView::handleButtonRelease(GdkEventButton* event) {
 
         m_state.cardResize.isResizing = false;
 
-        if (node && (std::abs(newBounds.w - oldBounds.w) > 1.0 ||
-                     std::abs(newBounds.h - oldBounds.h) > 1.0)) {
+        if (node && (newBounds.w != oldBounds.w || newBounds.h != oldBounds.h)) {
             // Commit to R-Tree spatial index
             m_api.setNodeBounds(nodeId, newBounds);
 
@@ -1782,7 +1886,10 @@ gboolean WorkspaceView::onMotion(GdkEventMotion* event) {
             }
         } else {
             newW = std::clamp(init.w + deltaWorldX, 180.0, 1200.0);
-            newH = std::clamp(init.h + deltaWorldY, 80.0, 1000.0);
+            const auto* card = dynamic_cast<const FluidCore::ExcerptCardNode*>(
+                m_api.findNode(m_state.cardResize.nodeId));
+            newH = card && card->isNote() ? NoteLayout::height(card->textSnippet(), newW)
+                                         : std::clamp(init.h + deltaWorldY, 80.0, 1000.0);
         }
 
         m_api.setNodeBounds(m_state.cardResize.nodeId, {init.x, init.y, newW, newH});
@@ -1812,10 +1919,14 @@ gboolean WorkspaceView::onMotion(GdkEventMotion* event) {
             if (m_state.dragSnap.dragCandidateIsChild &&
                 !m_state.dragSnap.dragCandidateParentStackId.empty()) {
                 if (auto* engine = dynamic_cast<FluidCore::FluidCoreEngine*>(&m_api)) {
-                    m_undoStack.pushAndExecute(std::make_unique<FluidCore::ExtractChildCommand>(
-                        engine->workspaceModel(), m_state.dragSnap.dragCandidateParentStackId,
-                        m_state.dragSnap.dragCandidateNodeId,
-                        m_state.dragSnap.dragInitialWorldPos));
+                    if (!FluidCore::extractChildWithEdges(
+                            m_undoStack, engine->workspaceModel(), engine->graphTopology(),
+                            m_state.dragSnap.dragCandidateParentStackId,
+                            m_state.dragSnap.dragCandidateNodeId,
+                            m_state.dragSnap.dragInitialWorldPos)) {
+                        m_state.dragSnap = {};
+                        return TRUE;
+                    }
                 } else {
                     m_api.extractChildFromStack(m_state.dragSnap.dragCandidateParentStackId,
                                                 m_state.dragSnap.dragCandidateNodeId,
@@ -1944,7 +2055,9 @@ gboolean WorkspaceView::onMotion(GdkEventMotion* event) {
                         }
                     }
 
-                    if (dynamic_cast<const FluidCore::ExcerptCardNode*>(node)) {
+                    if (const auto* card = dynamic_cast<const FluidCore::ExcerptCardNode*>(node)) {
+                        if (card->isNote())
+                            continue;
                         const auto anchorRect = FluidCore::CardLayoutEngine::getExcerptAnchorRect(
                             node->bounds(), m_state.viewport.originX, m_state.viewport.originY,
                             m_state.viewport.zoom);
@@ -1960,6 +2073,8 @@ gboolean WorkspaceView::onMotion(GdkEventMotion* event) {
                                 if (const auto* cExcerpt =
                                         dynamic_cast<const FluidCore::ExcerptCardNode*>(
                                             child.get())) {
+                                    if (cExcerpt->isNote())
+                                        continue;
                                     const auto anchorRect =
                                         FluidCore::CardLayoutEngine::getExcerptAnchorRect(
                                             cExcerpt->bounds(), m_state.viewport.originX,
@@ -2040,6 +2155,11 @@ gboolean WorkspaceView::onMotion(GdkEventMotion* event) {
                 gdk_window_set_cursor(win, pointerCursor);
                 if (pointerCursor)
                     g_object_unref(pointerCursor);
+            } else if (m_state.inking.currentTool == "text") {
+                GdkCursor* cursor = gdk_cursor_new_for_display(display, GDK_XTERM);
+                gdk_window_set_cursor(win, cursor);
+                if (cursor)
+                    g_object_unref(cursor);
             } else if (m_state.inking.currentTool != "pen" &&
                        m_state.inking.currentTool != "highlighter" &&
                        m_state.inking.currentTool != "eraser" &&
@@ -2099,6 +2219,22 @@ gboolean WorkspaceView::onKeyPress(GdkEventKey* event) {
         }
         break;
     }
+    case GDK_KEY_d:
+    case GDK_KEY_D: {
+        if ((event->state & GDK_CONTROL_MASK) && m_state.selectedNodeId) {
+            const auto* card = dynamic_cast<const FluidCore::ExcerptCardNode*>(
+                m_api.findNode(*m_state.selectedNodeId));
+            if (card && card->isNote()) {
+                const auto b = card->bounds();
+                const double offset = 24.0 / zoom();
+                WorkspaceInteraction::insertNote(m_state, m_api, {b.x + offset, b.y + offset},
+                                                 card->textSnippet(), &m_undoStack, card);
+                gtk_widget_queue_draw(m_area);
+                return TRUE;
+            }
+        }
+        break;
+    }
     case GDK_KEY_v:
     case GDK_KEY_V: {
         if (event->state & GDK_CONTROL_MASK) {
@@ -2109,7 +2245,8 @@ gboolean WorkspaceView::onKeyPress(GdkEventKey* event) {
                     return FALSE;
                 }
             }
-            if (pasteImageFromClipboard()) {
+            if (WorkspaceInteraction::pasteText(m_state, m_api, m_area) ||
+                pasteImageFromClipboard()) {
                 return TRUE;
             }
         }
@@ -2390,15 +2527,14 @@ bool WorkspaceView::pasteImageFromClipboard() {
     if (!clip)
         return false;
 
-    gboolean hasImage = gtk_clipboard_wait_is_image_available(clip);
-    gboolean hasText = gtk_clipboard_wait_is_text_available(clip);
-    if (!hasImage || hasText) {
-        return false; // Strict image-only requirement
-    }
 
     GdkPixbuf* pixbuf = gtk_clipboard_wait_for_image(clip);
     if (!pixbuf)
         return false;
+    if (!m_area || m_editor) {
+        g_object_unref(pixbuf);
+        return false;
+    }
 
     std::string assetsDir = getAssetsImagesDirectory();
     std::string filename = allocateUniqueImageFilename("screenshot");

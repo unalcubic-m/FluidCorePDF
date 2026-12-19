@@ -20,6 +20,8 @@ const char* ToolManager::toolToString(Tool tool) {
         return "crop";
     case Tool::Connector:
         return "connector";
+    case Tool::Text:
+        return "text";
     }
     return "select";
 }
@@ -39,6 +41,8 @@ Tool ToolManager::toolFromString(const std::string& name) {
         return Tool::Crop;
     if (lower == "connector" || lower == "link")
         return Tool::Connector;
+    if (lower == "text")
+        return Tool::Text;
     return Tool::Select;
 }
 

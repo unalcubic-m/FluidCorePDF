@@ -7,6 +7,7 @@
 #include "workspace/CardStackNode.h"
 #include "workspace/ExcerptCardNode.h"
 #include "workspace/ExcerptPayload.h"
+#include "workspace/NoteLayout.h"
 #include "workspace/WorkspaceView.h"
 
 #include <algorithm>
@@ -20,6 +21,31 @@
 #include <sstream>
 
 namespace FluidCoreApp {
+
+namespace {
+
+WorkspaceView* workspaceFor(GtkWidget* area) {
+    return area ? static_cast<WorkspaceView*>(
+                      g_object_get_data(G_OBJECT(area), "workspace-view-instance"))
+                : nullptr;
+}
+
+std::string selectionText(GtkSelectionData* data) {
+    // GTK assumes ISO-8859-1 for bare text/plain. Prefer valid UTF-8 from
+    // modern clients, leaving legacy encodings to GTK's normal conversion.
+    if (gtk_selection_data_get_target(data) == gdk_atom_intern_static_string("text/plain")) {
+        auto* bytes = reinterpret_cast<const char*>(gtk_selection_data_get_data(data));
+        const int length = gtk_selection_data_get_length(data);
+        if (bytes && length > 0 && g_utf8_validate(bytes, length, nullptr))
+            return {bytes, static_cast<std::size_t>(length)};
+    }
+    auto* utf8 = gtk_selection_data_get_text(data);
+    std::string text = utf8 ? reinterpret_cast<const char*>(utf8) : "";
+    g_free(utf8);
+    return text;
+}
+
+} // namespace
 
 std::string WorkspaceInteraction::getAssetsImagesDirectory(const std::string& projectBundlePath) {
     if (!projectBundlePath.empty()) {
@@ -129,6 +155,8 @@ const FluidCore::WorkspaceNode* WorkspaceInteraction::hitTestChildNodeAtWorldPoi
     FluidCore::FluidCoreAPI& api, const FluidCore::Point& worldPt, std::string* outParentStackId) {
     const FluidCore::Rectangle queryRect{worldPt.x - 1.0, worldPt.y - 1.0, 2.0, 2.0};
     auto hits = api.queryVisibleNodes(queryRect);
+    // The renderer paints the last overlapping card on top.
+    std::reverse(hits.begin(), hits.end());
     for (const auto* node : hits) {
         if (const auto* stack = dynamic_cast<const FluidCore::CardStackNode*>(node)) {
             if (!stack->isCollapsed()) {
@@ -156,6 +184,8 @@ WorkspaceInteraction::hitTestNodeAtWorldPoint(FluidCore::FluidCoreAPI& api,
                                               const FluidCore::Point& worldPt) {
     const FluidCore::Rectangle queryRect{worldPt.x - 1.0, worldPt.y - 1.0, 2.0, 2.0};
     auto hits = api.queryVisibleNodes(queryRect);
+    // The renderer paints the last overlapping card on top.
+    std::reverse(hits.begin(), hits.end());
     for (const auto* node : hits) {
         if (dynamic_cast<const FluidCore::ExcerptCardNode*>(node) ||
             dynamic_cast<const FluidCore::CardStackNode*>(node)) {
@@ -265,6 +295,55 @@ void WorkspaceInteraction::showNodeContextMenu(WorkspaceState& state, FluidCore:
     GtkWidget* menu = gtk_menu_new();
     const bool isStack = (dynamic_cast<const FluidCore::CardStackNode*>(node) != nullptr);
 
+    const auto* note = dynamic_cast<const FluidCore::ExcerptCardNode*>(node);
+    if (note && note->isNote()) {
+        struct Choice {
+            const char* label;
+            FluidCore::Color color;
+        };
+        static constexpr Choice palette[] = {
+            {"Neutral", {248, 249, 251, 255}},
+            {"Pale yellow", FluidCore::ExcerptCardNode::kDefaultNoteColor},
+            {"Pale blue", {219, 236, 254, 255}},
+            {"Pale green", {218, 245, 227, 255}},
+            {"Pale pink", {255, 226, 235, 255}},
+        };
+        auto* background = gtk_menu_item_new_with_label("Note color");
+        auto* colors = gtk_menu_new();
+        gtk_menu_item_set_submenu(GTK_MENU_ITEM(background), colors);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), background);
+        const auto current = note->color();
+        for (guint i = 0; i < G_N_ELEMENTS(palette); ++i) {
+            auto* item = gtk_check_menu_item_new_with_label(palette[i].label);
+            const auto color = palette[i].color;
+            gtk_check_menu_item_set_draw_as_radio(GTK_CHECK_MENU_ITEM(item), TRUE);
+            gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item),
+                                           current.r == color.r && current.g == color.g &&
+                                               current.b == color.b && current.a == color.a);
+            g_object_set_data(G_OBJECT(item), "note-color-index", GUINT_TO_POINTER(i));
+            g_signal_connect(
+                item, "activate", G_CALLBACK(+[](GtkCheckMenuItem* item, gpointer data) {
+                    if (!gtk_check_menu_item_get_active(item))
+                        return;
+                    auto* c = static_cast<MenuContext*>(data);
+                    auto* view = workspaceFor(c->area);
+                    auto* engine = dynamic_cast<FluidCore::FluidCoreEngine*>(c->api);
+                    const auto* note = dynamic_cast<const FluidCore::ExcerptCardNode*>(
+                        c->api->findNode(c->nodeId));
+                    if (!view || !engine || !note || !note->isNote())
+                        return;
+                    auto index = GPOINTER_TO_UINT(
+                        g_object_get_data(G_OBJECT(item), "note-color-index"));
+                    view->undoStack().pushAndExecute(std::make_unique<FluidCore::EditNoteCommand>(
+                        engine->workspaceModel(), c->nodeId, note->textSnippet(), note->bounds().h,
+                        palette[index].color));
+                    gtk_widget_queue_draw(c->area);
+                }),
+                ctx);
+            gtk_menu_shell_append(GTK_MENU_SHELL(colors), item);
+        }
+    }
+
     if (isStack) {
         GtkWidget* renameItem = gtk_menu_item_new_with_label("Rename Stack…");
         g_signal_connect_data(
@@ -298,22 +377,8 @@ void WorkspaceInteraction::showNodeContextMenu(WorkspaceState& state, FluidCore:
                                                   G_OBJECT(c->area), "workspace-view-instance"))
                                             : nullptr;
                 if (wsView && engine) {
-                    wsView->undoStack().beginMacro("Delete Node");
-                    if (!c->parentStackId.empty()) {
-                        wsView->undoStack().pushAndExecute(
-                            std::make_unique<FluidCore::ExtractChildCommand>(
-                                engine->workspaceModel(), c->parentStackId, c->nodeId,
-                                FluidCore::Point{0, 0}));
-                    }
-                    for (const auto& edgeId : c->api->getConnectedEdges(c->nodeId)) {
-                        wsView->undoStack().pushAndExecute(
-                            std::make_unique<FluidCore::RemoveEdgeCommand>(engine->graphTopology(),
-                                                                           edgeId));
-                    }
-                    wsView->undoStack().pushAndExecute(
-                        std::make_unique<FluidCore::RemoveNodeCommand>(engine->workspaceModel(),
-                                                                       c->nodeId));
-                    wsView->undoStack().endMacro();
+                    FluidCore::deleteNodeWithEdges(wsView->undoStack(), engine->workspaceModel(),
+                                                    engine->graphTopology(), c->nodeId);
                 } else {
                     if (!c->parentStackId.empty()) {
                         c->api->extractChildFromStack(c->parentStackId, c->nodeId, {0, 0});
@@ -330,6 +395,7 @@ void WorkspaceInteraction::showNodeContextMenu(WorkspaceState& state, FluidCore:
         static_cast<GConnectFlags>(0));
 
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), deleteItem);
+    g_signal_connect_swapped(menu, "selection-done", G_CALLBACK(gtk_widget_destroy), menu);
     gtk_widget_show_all(menu);
     gtk_menu_popup_at_pointer(GTK_MENU(menu), reinterpret_cast<GdkEvent*>(event));
 }
@@ -399,6 +465,108 @@ void WorkspaceInteraction::promptRenameStack(FluidCore::FluidCoreAPI& api, GtkWi
     gtk_widget_show_all(dialog);
 }
 
+bool WorkspaceInteraction::usableText(const std::string& text) {
+    if (!g_utf8_validate(text.data(), text.size(), nullptr))
+        return false;
+    for (const char* p = text.c_str(); *p; p = g_utf8_next_char(p)) {
+        const auto ch = g_utf8_get_char(p);
+        if (g_unichar_isprint(ch) && !g_unichar_isspace(ch))
+            return true;
+    }
+    return false;
+}
+
+bool WorkspaceInteraction::insertNote(WorkspaceState& state, FluidCore::FluidCoreAPI& api,
+                                      FluidCore::Point topLeft, const std::string& text,
+                                      FluidCore::UndoStack* history,
+                                      const FluidCore::ExcerptCardNode* original) {
+    if (!usableText(text) || (original && !original->isNote()))
+        return false;
+
+    gchar* uuid = g_uuid_string_random();
+    const std::string id = std::string("note-") + uuid;
+    g_free(uuid);
+    const double width = original ? original->bounds().w : NoteLayout::DefaultWidth;
+    const FluidCore::Rectangle bounds{topLeft.x, topLeft.y, width, NoteLayout::height(text, width)};
+    auto card = FluidCore::ExcerptCardNode::makeNote(id, bounds, text);
+    if (original) {
+        card->setColor(original->color());
+        card->setTags(original->tags());
+    }
+    card->setCreationTimestamp(g_get_real_time() / 1000);
+    auto* engine = dynamic_cast<FluidCore::FluidCoreEngine*>(&api);
+    if (history && engine) {
+        if (!history->pushAndExecute(std::make_unique<FluidCore::InsertNodeCommand>(
+                engine->workspaceModel(), std::move(card))))
+            return false;
+    } else if (api.insertNode(std::move(card)).empty()) {
+        return false;
+    }
+    state.selectedEdgeId.reset();
+    state.selectedNodeId = id;
+    return true;
+}
+
+std::string WorkspaceInteraction::clipboardText(GtkClipboard* clipboard, bool requireContent) {
+    // GTK's default text request can miss bare text/plain and uppercase
+    // charset=UTF-8 on X11. Request advertised plain targets directly.
+    GdkAtom* targets = nullptr;
+    gint count = 0;
+    if (!gtk_clipboard_wait_for_targets(clipboard, &targets, &count))
+        return {};
+    std::string text;
+    for (const char* mime : {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain;charset=UTF-8",
+                             "text/plain", "COMPOUND_TEXT", "TEXT", "STRING"}) {
+        const auto target = gdk_atom_intern_static_string(mime);
+        if (std::find(targets, targets + count, target) == targets + count)
+            continue;
+        if (auto* selection = gtk_clipboard_wait_for_contents(clipboard, target)) {
+            text = selectionText(selection);
+            gtk_selection_data_free(selection);
+            // Whitespace is a valid insert inside an editor. On the canvas,
+            // try other formats before falling back to an image.
+            if (!text.empty() && (!requireContent || usableText(text)))
+                break;
+            text.clear();
+        }
+    }
+    g_free(targets);
+    return text;
+}
+
+bool WorkspaceInteraction::pasteText(WorkspaceState& state, FluidCore::FluidCoreAPI& api,
+                                     GtkWidget* area) {
+    const int width = gtk_widget_get_allocated_width(area);
+    const int height = gtk_widget_get_allocated_height(area);
+    auto* window = gtk_widget_get_window(area);
+    auto* seat = gdk_display_get_default_seat(gtk_widget_get_display(area));
+    auto* pointer = seat ? gdk_seat_get_pointer(seat) : nullptr;
+    double x = 0, y = 0;
+    const bool inside = window && pointer &&
+                        gdk_device_get_window_at_position_double(pointer, &x, &y) == window &&
+                        x >= 0 && x < width && y >= 0 && y < height;
+    if (!inside) {
+        // Center the first lines, keeping the start of long notes visible.
+        x = std::max(0.0, (width - NoteLayout::DefaultWidth * state.viewport.zoom) / 2);
+        y = std::max(0.0, (height - NoteLayout::MinHeight * state.viewport.zoom) / 2);
+    }
+    const auto position = state.viewport.screenToWorld(x, y);
+    // A slow clipboard owner can spin GTK's event loop. If the user moved
+    // into an editor or closed the window, cancel both text and image paste.
+    const bool focused = gtk_widget_is_focus(area);
+    g_object_ref(area);
+    auto text = clipboardText(gtk_widget_get_clipboard(area, GDK_SELECTION_CLIPBOARD), true);
+    const bool canceled = !gtk_widget_get_mapped(area) || (focused && !gtk_widget_is_focus(area));
+    g_object_unref(area);
+    if (canceled)
+        return true;
+    auto* view = workspaceFor(area);
+    if (!insertNote(state, api, position, text, view ? &view->undoStack() : nullptr))
+        return false;
+    gtk_widget_queue_draw(area);
+    return true;
+}
+
 void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::FluidCoreAPI& api,
                                              GtkWidget* area, GdkDragContext* context, gint x,
                                              gint y, GtkSelectionData* data, guint info, guint time,
@@ -414,17 +582,17 @@ void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::F
     }
 
     FluidCore::Point dropWorld = state.viewport.screenToWorld(x, y);
-    WorkspaceView* wsView = (area && GTK_IS_WIDGET(area))
-                                ? static_cast<WorkspaceView*>(
-                                      g_object_get_data(G_OBJECT(area), "workspace-view-instance"))
-                                : nullptr;
+    auto* wsView = workspaceFor(area);
+    auto target = gtk_selection_data_get_target(data);
 
-    // 1. Internal excerpt payload
-    std::optional<FluidCore::ExcerptDropPayload> payloadOpt =
-        FluidCore::deserializeExcerptPayload(reinterpret_cast<const uint8_t*>(rawData), len);
+    // 1. Only a same-app excerpt target can carry a PDF source. A plain
+    // text drop may itself happen to contain a serialized excerpt.
+    std::optional<FluidCore::ExcerptDropPayload> payloadOpt;
+    if (target == gdk_atom_intern_static_string("application/x-fluid-excerpt"))
+        payloadOpt = FluidCore::deserializeExcerptPayload(rawData, len);
 
     // 2. Dragged file URIs from Windows Explorer / Desktop / Browser
-    if (!payloadOpt.has_value()) {
+    if (target == gdk_atom_intern_static_string("text/uri-list")) {
         gchar** uris = gtk_selection_data_get_uris(data);
         if (uris) {
             std::string assetsDir =
@@ -512,7 +680,7 @@ void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::F
     }
 
     // 3. Raw pixbuf drop
-    if (!payloadOpt.has_value()) {
+    if (gtk_targets_include_image(&target, 1, FALSE)) {
         GdkPixbuf* pixbuf = gtk_selection_data_get_pixbuf(data);
         if (pixbuf) {
             std::string assetsDir =
@@ -565,20 +733,14 @@ void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::F
         }
     }
 
-    // 4. Plain text drop fallback
-    if (!payloadOpt.has_value()) {
-        guchar* textData = gtk_selection_data_get_text(data);
-        if (textData) {
-            FluidCore::ExcerptDropPayload fallbackPayload;
-            fallbackPayload.sourceDocId = "clipboard";
-            fallbackPayload.sourcePageNo = 0;
-            fallbackPayload.sourceNormalizedRect = {0.0, 0.0, 1.0, 1.0};
-            fallbackPayload.textSnippet = reinterpret_cast<char*>(textData);
-            fallbackPayload.isImageExcerpt = false;
-            fallbackPayload.color = {255, 220, 0, 255};
-            payloadOpt = fallbackPayload;
-            g_free(textData);
-        }
+    // 4. External text is a personal note, without a source anchor.
+    if (gtk_targets_include_text(&target, 1)) {
+        const bool inserted = insertNote(state, api, dropWorld, selectionText(data),
+                                         wsView ? &wsView->undoStack() : nullptr);
+        if (area)
+            gtk_widget_queue_draw(area);
+        gtk_drag_finish(context, inserted, FALSE, time);
+        return;
     }
 
     if (payloadOpt.has_value()) {
@@ -604,10 +766,6 @@ void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::F
         }
 
         auto* engine = dynamic_cast<FluidCore::FluidCoreEngine*>(&api);
-        WorkspaceView* wsView = (area && GTK_IS_WIDGET(area))
-                                    ? static_cast<WorkspaceView*>(g_object_get_data(
-                                          G_OBJECT(area), "workspace-view-instance"))
-                                    : nullptr;
 
         if (wsView && engine) {
             wsView->undoStack().pushAndExecute(std::make_unique<FluidCore::InsertNodeCommand>(

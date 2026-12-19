@@ -5,6 +5,7 @@
 #include "storage/AnnotationStore.h"
 #include "workspace/ExcerptCardNode.h"
 #include "workspace/PhysicsSolver.h"
+#include "workspace/NoteLayout.h"
 
 #include <optional>
 #include <string>
@@ -113,6 +114,8 @@ struct CardResizeState {
 
 struct WorkspaceState {
     ViewportTransform viewport;
+    std::string editingNoteId;
+    mutable NoteLayout::Cache noteLayouts;
     DragSnapState dragSnap;
     CardResizeState cardResize;
     InkingState inking;

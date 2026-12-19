@@ -17,6 +17,7 @@ class PalmRejectionEngine;
 namespace FluidCoreApp {
 
 class ExcerptTileCache;
+class NoteEditor;
 
 class WorkspaceView {
   public:
@@ -32,8 +33,13 @@ class WorkspaceView {
     WorkspaceView(const WorkspaceView&) = delete;
     WorkspaceView& operator=(const WorkspaceView&) = delete;
 
-    GtkWidget* widget() const { return m_area; }
+    GtkWidget* widget() const { return m_overlay; }
     GtkWidget* drawingArea() const { return m_area; }
+
+    bool editingNote() const { return m_editor != nullptr; }
+    bool editorContains(GtkWidget* widget) const;
+    void finishNote(bool commit = true);
+    void setOnTextToolUsed(std::function<void()> cb) { m_onTextToolUsed = std::move(cb); }
 
     // Undo / Redo manager
     bool undo();
@@ -187,6 +193,11 @@ class WorkspaceView {
     gboolean onDragMotion(GdkDragContext* context, gint x, gint y, guint time);
     void onDragLeave(GdkDragContext* context, guint time);
 
+    void startNote(FluidCore::Point point, const FluidCore::ExcerptCardNode* card);
+    GtkWidget* m_overlay = nullptr;
+    std::unique_ptr<NoteEditor> m_editor;
+    FluidCore::Point m_noteOrigin{};
+    std::function<void()> m_onTextToolUsed;
     GtkWidget* m_area = nullptr;
     FluidCore::FluidCoreAPI& m_api;
     WorkspaceState m_state;

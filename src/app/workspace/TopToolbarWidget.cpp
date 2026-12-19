@@ -239,7 +239,7 @@ void TopToolbarWidget::createWidgets() {
     GtkStyleContext* rootCtx = gtk_widget_get_style_context(m_rootContainer);
     gtk_style_context_add_class(rootCtx, "fc-top-toolbar-strip");
 
-    m_pillBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    m_pillBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
     GtkStyleContext* pillCtx = gtk_widget_get_style_context(m_pillBox);
     gtk_style_context_add_class(pillCtx, "fc-top-toolbar-pill");
     gtk_box_pack_start(GTK_BOX(m_rootContainer), m_pillBox, FALSE, FALSE, 0);
@@ -257,6 +257,8 @@ void TopToolbarWidget::createWidgets() {
         createToolToggleBtn(AppIcon::Crop, "Crop", "Excerpt Crop Tool [C / Alt+5]", &m_cropIcon);
     m_connectorBtn = createToolToggleBtn(AppIcon::Link, "Link",
                                          "Ink Connector / Edge Tool [A / Alt+6]", &m_connectorIcon);
+    m_textBtn = createToolToggleBtn(AppIcon::Text, "Text",
+                                    "Click empty canvas to add a text card [T]", &m_textIcon);
 
     gtk_box_pack_start(GTK_BOX(m_pillBox), m_selectBtn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(m_pillBox), m_penBtn, FALSE, FALSE, 0);
@@ -264,6 +266,7 @@ void TopToolbarWidget::createWidgets() {
     gtk_box_pack_start(GTK_BOX(m_pillBox), m_eraserBtn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(m_pillBox), m_cropBtn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(m_pillBox), m_connectorBtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(m_pillBox), m_textBtn, FALSE, FALSE, 0);
 
     auto wireToolBtn = [this](GtkWidget* btn, Tool tool) {
         struct ToolBtnCtx {
@@ -288,6 +291,7 @@ void TopToolbarWidget::createWidgets() {
     wireToolBtn(m_eraserBtn, Tool::Eraser);
     wireToolBtn(m_cropBtn, Tool::Crop);
     wireToolBtn(m_connectorBtn, Tool::Connector);
+    wireToolBtn(m_textBtn, Tool::Text);
 
     // Separator and Inking Properties Pill Controls
     m_inkingSep = createSeparator();
@@ -415,6 +419,7 @@ void TopToolbarWidget::onToolStateChanged(Tool tool) {
     updateTool(m_eraserBtn, m_eraserIcon, AppIcon::Eraser, tool == Tool::Eraser);
     updateTool(m_cropBtn, m_cropIcon, AppIcon::Crop, tool == Tool::Crop);
     updateTool(m_connectorBtn, m_connectorIcon, AppIcon::Link, tool == Tool::Connector);
+    updateTool(m_textBtn, m_textIcon, AppIcon::Text, tool == Tool::Text);
 
     m_updatingToolUI = false;
 

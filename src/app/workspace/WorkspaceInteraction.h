@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FluidCoreAPI.h"
+#include "undo/UndoStack.h"
 #include "workspace/CardLayoutEngine.h"
 #include "workspace/WorkspaceState.h"
 
@@ -53,7 +54,16 @@ class WorkspaceInteraction {
     static std::string allocateUniqueImageFilename(const std::string& assetsDir,
                                                    const std::string& prefix = "image");
 
-    // Drag-and-drop drop handling
+    // Shared by the text tool, external plain-text drops, and clipboard paste.
+    static bool usableText(const std::string& text);
+    static bool insertNote(WorkspaceState& state, FluidCore::FluidCoreAPI& api,
+                           FluidCore::Point topLeft, const std::string& text,
+                           FluidCore::UndoStack* history = nullptr,
+                           const FluidCore::ExcerptCardNode* original = nullptr);
+    static std::string clipboardText(GtkClipboard* clipboard, bool requireContent = false);
+    static bool pasteText(WorkspaceState& state, FluidCore::FluidCoreAPI& api, GtkWidget* area);
+
+    // Drag-and-drop handling
     static void handleExcerptDrop(WorkspaceState& state, FluidCore::FluidCoreAPI& api,
                                   GtkWidget* area, GdkDragContext* context, gint x, gint y,
                                   GtkSelectionData* data, guint info, guint time,

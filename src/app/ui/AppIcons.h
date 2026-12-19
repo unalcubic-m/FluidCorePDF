@@ -12,6 +12,7 @@ enum class AppIcon {
     Eraser,
     Crop,
     Link,
+    Text,
 
     // History & Navigation
     Undo,

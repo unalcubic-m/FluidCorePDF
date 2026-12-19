@@ -10,6 +10,7 @@
 #include "services/ToolManager.h"
 #include "window/AppHeaderBar.h"
 #include "workspace/ExcerptCardNode.h"
+#include "workspace/RasterImage.h"
 #include "workspace/TopToolbarWidget.h"
 #include "workspace/WorkspaceView.h"
 
@@ -126,6 +127,27 @@ std::string resolveLtprojPath(const std::string& inputPath) {
     return inputPath;
 }
 
+// Project documents can be bundled or referenced at their local source path.
+// Raster assets have separate records and must never be opened as the reader PDF.
+bool isPdfRecord(const FluidCore::DocumentRecord& doc) {
+    return !FluidCoreApp::isRasterImageDoc(doc.filename) &&
+           (g_ascii_strcasecmp(std::filesystem::path(doc.filename).extension().string().c_str(),
+                               ".pdf") == 0 || !doc.externalPath.empty() ||
+            g_ascii_strcasecmp(std::filesystem::path(doc.relativePath).extension().string().c_str(),
+                               ".pdf") == 0);
+}
+
+std::string resolveDocument(const std::filesystem::path& bundle,
+                            const FluidCore::DocumentRecord& doc) {
+    std::error_code ec;
+    for (const auto& path : {bundle / doc.relativePath, std::filesystem::path(doc.externalPath),
+                             std::filesystem::path(doc.relativePath)}) {
+        if (std::filesystem::is_regular_file(path, ec))
+            return path.string();
+    }
+    return {};
+}
+
 void showMessage(GtkWindow* parent, GtkMessageType type, const std::string& title,
                  const std::string& message) {
     GtkWidget* dialog =
@@ -133,6 +155,14 @@ void showMessage(GtkWindow* parent, GtkMessageType type, const std::string& titl
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", message.c_str());
     gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
+}
+
+void warnIfAnnotationsUnavailable(GtkWindow* window, const FluidCoreApp::DocumentPane& pane) {
+    if (pane.annotationLoadFailed()) {
+        showMessage(window, GTK_MESSAGE_WARNING, "Could not read PDF annotations",
+                    "You can save canvas notes. The original .xopp file will be preserved. "
+                    "Repair it and reopen the project before adding PDF ink.");
+    }
 }
 
 // Minimal concrete node so the demo shell can seed generic notes alongside excerpts.
@@ -281,6 +311,8 @@ void performSaveProjectAs(AppViewContext* ctx);
 void confirmDiscardUnsavedChanges(AppViewContext* ctx, std::function<void()> onProceed) {
     if (!ctx)
         return;
+    if (ctx->workspace)
+        ctx->workspace->finishNote();
     bool dirty = ctx->isProjectDirty || (ctx->workspace && ctx->workspace->canUndo()) ||
                  (ctx->pane && ctx->pane->canUndo());
     if (!dirty) {
@@ -306,29 +338,8 @@ void confirmDiscardUnsavedChanges(AppViewContext* ctx, std::function<void()> onP
     gtk_widget_destroy(dialog);
 
     if (response == GTK_RESPONSE_ACCEPT) {
-        if (ctx->engine && ctx->engine->isProjectOpen()) {
-            std::string err;
-            bool ok = ctx->engine->saveProjectWithError(&err);
-            if (ctx->pane) {
-                ok = ok && ctx->pane->saveAnnotations();
-            }
-            if (ok) {
-                ctx->isProjectDirty = false;
-                if (ctx->headerBar) {
-                    ctx->headerBar->setSaveStatus(FluidCoreApp::SaveStatus::Saved);
-                }
-                onProceed();
-            } else {
-                if (ctx->headerBar) {
-                    ctx->headerBar->setSaveStatus(FluidCoreApp::SaveStatus::Failed);
-                }
-                showMessage(ctx->window, GTK_MESSAGE_ERROR, "Save Failed",
-                            "Could not save project: " + err);
-            }
-        } else {
-            ctx->pendingActionProceed = std::move(onProceed);
-            performSaveProject(ctx);
-        }
+        ctx->pendingActionProceed = std::move(onProceed);
+        performSaveProject(ctx);
     } else if (response == GTK_RESPONSE_REJECT) {
         ctx->isProjectDirty = false;
         onProceed();
@@ -557,7 +568,10 @@ void performSaveProjectAs(AppViewContext* ctx) {
                 if (!node)
                     return;
                 if (auto* card = dynamic_cast<FluidCore::ExcerptCardNode*>(node)) {
-                    if (card->isImageExcerpt()) {
+                    if (card->isNote())
+                        return;
+                    if (card->isImageExcerpt() &&
+                        FluidCoreApp::isRasterImageDoc(card->sourceDocId())) {
                         std::string docId = card->sourceDocId();
                         std::filesystem::path imgPath(docId);
                         std::string imgFilename = imgPath.filename().string();
@@ -669,10 +683,11 @@ void performSaveProjectAs(AppViewContext* ctx) {
             }
         }
 
-        // Execute save
+        const auto title = bundlePath.stem().string();
+        ctx->engine->projectStore().setProjectTitle(title);
         bool ok = ctx->engine->saveProjectWithError(&err);
         if (ctx->pane) {
-            ok = ok && ctx->pane->saveAnnotations();
+            ok = ok && ctx->pane->saveAnnotations(&err);
         }
 
         if (ok) {
@@ -685,9 +700,6 @@ void performSaveProjectAs(AppViewContext* ctx) {
                 ctx->pane->undoStack().clear();
             ctx->isProjectDirty = false;
 
-            std::filesystem::path stemPath(chosenPath);
-            std::string title = stemPath.stem().string();
-            ctx->engine->projectStore().setProjectTitle(title);
             if (ctx->headerBar) {
                 ctx->headerBar->setProjectTitle(title, chosenPath);
                 ctx->headerBar->setSaveStatus(FluidCoreApp::SaveStatus::Saved);
@@ -724,12 +736,15 @@ void performSaveProjectAs(AppViewContext* ctx) {
 void performSaveProject(AppViewContext* ctx) {
     if (!ctx)
         return;
+    if (ctx->workspace)
+        ctx->workspace->finishNote();
     if (!ctx->engine || !ctx->engine->isProjectOpen()) {
         performSaveProjectAs(ctx);
         return;
     }
 
     try {
+        auto proceed = std::exchange(ctx->pendingActionProceed, nullptr);
         std::filesystem::path bundlePath(ctx->engine->projectPath());
         std::error_code ec;
 
@@ -827,7 +842,10 @@ void performSaveProject(AppViewContext* ctx) {
                 if (!node)
                     return;
                 if (auto* card = dynamic_cast<FluidCore::ExcerptCardNode*>(node)) {
-                    if (card->isImageExcerpt()) {
+                    if (card->isNote())
+                        return;
+                    if (card->isImageExcerpt() &&
+                        FluidCoreApp::isRasterImageDoc(card->sourceDocId())) {
                         std::string docId = card->sourceDocId();
                         std::filesystem::path imgPath(docId);
                         std::string imgFilename = imgPath.filename().string();
@@ -922,7 +940,7 @@ void performSaveProject(AppViewContext* ctx) {
         std::string err;
         bool ok = ctx->engine->saveProjectWithError(&err);
         if (ctx->pane) {
-            ok = ok && ctx->pane->saveAnnotations();
+            ok = ok && ctx->pane->saveAnnotations(&err);
         }
 
         if (ok) {
@@ -934,6 +952,8 @@ void performSaveProject(AppViewContext* ctx) {
             if (ctx->headerBar) {
                 ctx->headerBar->setSaveStatus(FluidCoreApp::SaveStatus::Saved);
             }
+            if (proceed)
+                proceed();
         } else {
             if (ctx->headerBar) {
                 ctx->headerBar->setSaveStatus(FluidCoreApp::SaveStatus::Failed);
@@ -1013,65 +1033,28 @@ void performOpenProject(AppViewContext* ctx) {
                 ctx->excerptTileCache->clear();
             }
 
+            // A notes-only project must not inherit PDF records from the previous project.
+            if (ctx->pdfDocService)
+                ctx->pdfDocService->clear();
             auto docs = ctx->engine->projectStore().listDocuments();
             // Filter to find actual PDF documents (ignore image asset records)
             std::vector<FluidCore::DocumentRecord> pdfDocs;
             for (const auto& doc : docs) {
-                std::string fn = doc.filename;
-                std::string rel = doc.relativePath;
-                std::string ext = doc.externalPath;
-                auto endsWithPdf = [](const std::string& s) {
-                    if (s.size() < 4)
-                        return false;
-                    std::string tail = s.substr(s.size() - 4);
-                    std::transform(tail.begin(), tail.end(), tail.begin(),
-                                   [](unsigned char c) { return std::tolower(c); });
-                    return tail == ".pdf";
-                };
-                if (endsWithPdf(fn) || endsWithPdf(rel) || endsWithPdf(ext) || !ext.empty()) {
+                if (isPdfRecord(doc))
                     pdfDocs.push_back(doc);
-                }
             }
 
             if (!pdfDocs.empty()) {
                 std::filesystem::path bundle(chosenPath);
                 auto primaryDoc = pdfDocs[0];
-                std::string resolvedPath;
+                auto resolvedPath = resolveDocument(bundle, primaryDoc);
                 std::error_code ec;
-
-                // Option 1: Legacy bundled document
-                std::filesystem::path bundledPath = bundle / primaryDoc.relativePath;
-                if (std::filesystem::exists(bundledPath, ec) &&
-                    std::filesystem::is_regular_file(bundledPath, ec)) {
-                    resolvedPath = bundledPath.string();
-                }
-                ec.clear();
-
-                // Option 2: External path reference
-                if (resolvedPath.empty() && !primaryDoc.externalPath.empty()) {
-                    std::filesystem::path extPath(primaryDoc.externalPath);
-                    if (std::filesystem::exists(extPath, ec) &&
-                        std::filesystem::is_regular_file(extPath, ec)) {
-                        resolvedPath = extPath.string();
-                    }
-                    ec.clear();
-                }
-
-                // Option 3: Fallback check relativePath as literal path
-                if (resolvedPath.empty() && !primaryDoc.relativePath.empty()) {
-                    std::filesystem::path literalPath(primaryDoc.relativePath);
-                    if (std::filesystem::exists(literalPath, ec) &&
-                        std::filesystem::is_regular_file(literalPath, ec)) {
-                        resolvedPath = literalPath.string();
-                    }
-                    ec.clear();
-                }
 
                 // Missing / Moved external PDF: Prompt interactive "Locate PDF" flow
                 if (resolvedPath.empty()) {
                     std::string missingLoc = !primaryDoc.externalPath.empty()
                                                  ? primaryDoc.externalPath
-                                                 : bundledPath.string();
+                                                 : (bundle / primaryDoc.relativePath).string();
                     GtkWidget* warnDialog = gtk_message_dialog_new(
                         ctx->window, GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_NONE,
                         "Referenced PDF document could not be found at:\n%s\n\nWould you like to "
@@ -1140,16 +1123,17 @@ void performOpenProject(AppViewContext* ctx) {
                     ec.clear();
 
                     ctx->pane->setCompanionPath(companionToUse);
-                    ctx->pane->loadCompanionAnnotations(companionToUse);
+                    if (std::filesystem::exists(companionToUse, ec))
+                        ctx->pane->loadCompanionAnnotations(companionToUse);
+                    warnIfAnnotationsUnavailable(ctx->window, *ctx->pane);
                 } else if (ctx->pane) {
                     ctx->pane->closeDocument();
                 }
 
                 if (ctx->pdfDocService && !resolvedPath.empty()) {
-                    ctx->pdfDocService->clear();
                     PopplerDocument* activeDoc =
                         (ctx->pane && ctx->pane->document()) ? ctx->pane->document() : nullptr;
-                    for (const auto& doc : docs) {
+                    for (const auto& doc : pdfDocs) {
                         std::string dPath;
                         if (doc.docId == primaryDoc.docId) {
                             dPath = resolvedPath;
@@ -1250,6 +1234,7 @@ void performOpenPdf(AppViewContext* ctx) {
             if (ctx->pane) {
                 std::string previousPdf = ctx->pane->pdfPath();
                 bool loaded = ctx->pane->loadDocument(chosenPath);
+                warnIfAnnotationsUnavailable(ctx->window, *ctx->pane);
                 if (loaded && ctx->pane->document() && ctx->pdfDocService) {
                     ctx->pdfDocService->registerMainDocument(ctx->pane->docId(),
                                                              ctx->pane->document(), chosenPath);
@@ -1328,6 +1313,8 @@ void performNewProject(AppViewContext* ctx) {
 void performExport(AppViewContext* ctx) {
     if (!ctx)
         return;
+    if (ctx->workspace)
+        ctx->workspace->finishNote();
     FluidCoreApp::ExportDialog::show(ctx->window, ctx->pane, ctx->workspace, ctx->engine);
 }
 
@@ -2599,13 +2586,14 @@ void onActivate(GtkApplication* app, gpointer userData) {
     if (activePdfPath.empty() && context->projectPath && !context->projectPath->empty() &&
         context->engine && context->engine->isProjectOpen()) {
         auto docs = context->engine->projectStore().listDocuments();
-        if (!docs.empty()) {
-            std::filesystem::path bundle(*context->projectPath);
-            activePdfPath = (bundle / docs[0].relativePath).string();
-            if (docs[0].pageCount > 0 && docs[0].lastViewedPage < docs[0].pageCount) {
-                activePage = docs[0].lastViewedPage;
-            } else if (docs[0].pageCount > 0) {
-                activePage = docs[0].pageCount - 1;
+        for (const auto& doc : docs) {
+            if (!isPdfRecord(doc))
+                continue;
+            activePdfPath = resolveDocument(*context->projectPath, doc);
+            if (!activePdfPath.empty()) {
+                if (doc.pageCount)
+                    activePage = std::min(doc.lastViewedPage, doc.pageCount - 1);
+                break;
             }
         }
     }
@@ -2648,6 +2636,10 @@ void onActivate(GtkApplication* app, gpointer userData) {
     g_object_set_data_full(
         G_OBJECT(app), "top-toolbar", topToolbar,
         +[](gpointer data) { delete static_cast<FluidCoreApp::TopToolbarWidget*>(data); });
+
+    workspace->setOnTextToolUsed([toolManager]() {
+        toolManager->setActiveTool(FluidCoreApp::Tool::Select);
+    });
 
     toolManager->addChangeListener([documentPane, workspace, toolManager](FluidCoreApp::Tool tool) {
         const char* toolStr = FluidCoreApp::ToolManager::toolToString(tool);
@@ -2706,12 +2698,20 @@ void onActivate(GtkApplication* app, gpointer userData) {
         auto docs = context->engine->projectStore().listDocuments();
         std::filesystem::path bundle(*context->projectPath);
         for (const auto& doc : docs) {
-            std::string dPath = (bundle / doc.relativePath).string();
-            if (documentPane->document() && doc.docId == docs[0].docId) {
-                pdfDocService->registerMainDocument(doc.docId, documentPane->document(), dPath);
-            } else {
-                pdfDocService->registerMainDocument(doc.docId, nullptr, dPath);
-            }
+            if (!isPdfRecord(doc))
+                continue;
+            auto path = resolveDocument(bundle, doc);
+            pdfDocService->registerMainDocument(
+                doc.docId, path == activePdfPath ? documentPane->document() : nullptr, path);
+        }
+        workspace->setProjectBundlePath(*context->projectPath);
+        if (documentPane->document()) {
+            auto companion = bundle / "documents" / std::filesystem::path(activePdfPath).filename();
+            companion.replace_extension(".xopp");
+            documentPane->setCompanionPath(companion.string());
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(companion, ec))
+                documentPane->loadCompanionAnnotations(companion.string());
         }
     } else if (documentPane->document()) {
         pdfDocService->registerMainDocument(documentPane->docId(), documentPane->document(),
@@ -2839,7 +2839,7 @@ void onActivate(GtkApplication* app, gpointer userData) {
         for (const auto* node :
              context->engine->queryVisibleNodes(FluidCore::Rectangle{-1e6, -1e6, 2e6, 2e6})) {
             auto* excerpt = dynamic_cast<const FluidCore::ExcerptCardNode*>(node);
-            if (excerpt && excerpt->sourcePageNo() < pages.size()) {
+            if (excerpt && !excerpt->isNote() && excerpt->sourcePageNo() < pages.size()) {
                 const auto& page = pages[excerpt->sourcePageNo()];
                 const auto& srcRect = excerpt->sourceNormalizedRect();
                 double y0 = page.y + srcRect.y * page.height;
@@ -2958,6 +2958,36 @@ void onActivate(GtkApplication* app, gpointer userData) {
     g_object_set_data_full(
         G_OBJECT(app), "app-view-context", viewCtx,
         +[](gpointer data) { delete static_cast<AppViewContext*>(data); });
+
+    // A close request must go through the same commit / save / discard path
+    // as switching projects. Cancelling either dialog leaves the window open.
+    g_signal_connect(window, "delete-event",
+                     G_CALLBACK(+[](GtkWidget* widget, GdkEvent*, gpointer data) -> gboolean {
+                         auto* ctx = static_cast<AppViewContext*>(data);
+                         confirmDiscardUnsavedChanges(ctx, [widget]() { gtk_widget_destroy(widget); });
+                         return TRUE;
+                     }), viewCtx);
+
+    // Capture before buttons, the PDF pane or canvas consume the click. Losing
+    // window focus alone (e.g. copying from a browser) leaves the editor open.
+    auto* clicks = gtk_gesture_multi_press_new(window);
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(clicks), 0);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(clicks), GTK_PHASE_CAPTURE);
+    g_object_set_data_full(G_OBJECT(window), "note-clicks", clicks, g_object_unref);
+    g_signal_connect(clicks, "pressed",
+                     G_CALLBACK(+[](GtkGestureMultiPress* press, gint, double, double, gpointer data) {
+                         auto* ws = static_cast<FluidCoreApp::WorkspaceView*>(data);
+                         if (!ws->editingNote())
+                             return;
+                         auto* sequence =
+                             gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(press));
+                         const auto* event = gtk_gesture_get_last_event(GTK_GESTURE(press), sequence);
+                         if (event) {
+                             auto* target = gtk_get_event_widget(const_cast<GdkEvent*>(event));
+                             if (!ws->editorContains(target))
+                                 ws->finishNote();
+                         }
+                     }), workspace);
 
     // Wire HeaderBar callbacks
     headerBar->setOnNewProject([viewCtx]() { performNewProject(viewCtx); });
@@ -3369,6 +3399,17 @@ void onActivate(GtkApplication* app, gpointer userData) {
             const bool shift = (event->state & GDK_SHIFT_MASK) != 0;
             const bool alt = (event->state & GDK_MOD1_MASK) != 0;
 
+            // Route directly to the focused editor before GtkWindow activates
+            // global accelerators, particularly Ctrl+Z and Ctrl+Shift+Z.
+            if (ws && ws->editingNote() &&
+                ws->editorContains(gtk_window_get_focus(GTK_WINDOW(windowWidget)))) {
+                if (ctrl && !alt && gdk_keyval_to_lower(event->keyval) == GDK_KEY_s)
+                    performSaveProject(ctx);
+                else
+                    gtk_window_propagate_key_event(GTK_WINDOW(windowWidget), event);
+                return TRUE;
+            }
+
             if (ctrl && !shift && (event->keyval == GDK_KEY_n || event->keyval == GDK_KEY_N)) {
                 performNewProject(ctx);
                 return TRUE;
@@ -3598,6 +3639,11 @@ void onActivate(GtkApplication* app, gpointer userData) {
                         tm->setActiveTool(FluidCoreApp::Tool::Select);
                     return TRUE;
                 }
+                if (event->keyval == GDK_KEY_t || event->keyval == GDK_KEY_T) {
+                    if (tm)
+                        tm->setActiveTool(FluidCoreApp::Tool::Text);
+                    return TRUE;
+                }
                 if (event->keyval == GDK_KEY_p || event->keyval == GDK_KEY_P ||
                     event->keyval == GDK_KEY_b || event->keyval == GDK_KEY_B ||
                     event->keyval == GDK_KEY_F1) {
@@ -3660,6 +3706,8 @@ void onActivate(GtkApplication* app, gpointer userData) {
                          auto* ctx = static_cast<AppViewContext*>(data);
                          if (!ctx)
                              return FALSE;
+                         if (ctx->workspace && ctx->workspace->editingNote())
+                             return FALSE;
                          if (event->keyval == GDK_KEY_space) {
                              if (ctx->workspace) {
                                  ctx->workspace->setSpacePressed(false);
@@ -3686,6 +3734,7 @@ void onActivate(GtkApplication* app, gpointer userData) {
     gtk_window_set_title(GTK_WINDOW(window), "FluidCore");
     gtk_window_set_position(GTK_WINDOW(window), GTK_WIN_POS_CENTER);
     gtk_widget_show_all(window);
+    warnIfAnnotationsUnavailable(GTK_WINDOW(window), *documentPane);
     gtk_window_deiconify(GTK_WINDOW(window));
     gtk_window_present(GTK_WINDOW(window));
 

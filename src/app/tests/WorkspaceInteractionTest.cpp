@@ -1,9 +1,12 @@
 #include "workspace/WorkspaceInteraction.h"
 #include "FluidCoreEngine.h"
+#include "undo/UndoStack.h"
 #include "workspace/CardStackNode.h"
 #include "workspace/ExcerptCardNode.h"
+#include "workspace/NoteLayout.h"
 
 #include <cmath>
+#include <cstring>
 #include <iostream>
 
 namespace {
@@ -97,6 +100,146 @@ int testSpatialHitTesting() {
     return failed;
 }
 
+const std::string noteText = "  ğ Ğ ü Ü ş Ş ı İ ö Ö ç Ç\n\nμ σ Δ ± ° × α β ≤ ≥ → N·cm MPa\n";
+
+int testNoteInsertion() {
+    int failed = 0;
+    FluidCoreEngine engine("notes");
+    UndoStack history;
+    WorkspaceState state;
+    state.selectedEdgeId = "old-selection";
+    const Point origin{-100.0, 240.5};
+    for (const std::string& bad : std::vector<std::string>{
+             "", "  \t\r\n", "\u00a0\u2003", "\xff", std::string("a\0b", 3)}) {
+        failed += check(!WorkspaceInteraction::insertNote(state, engine, origin, bad, &history),
+                        "Empty, whitespace and invalid UTF-8 do not create notes");
+    }
+    failed += check(!history.canUndo() && !state.selectedNodeId && state.selectedEdgeId,
+                    "Rejected text leaves selection and history unchanged");
+    failed += check(WorkspaceInteraction::insertNote(state, engine, origin, noteText, &history),
+                    "Pasted text creates a note");
+    const auto id = state.selectedNodeId.value_or("");
+    const auto* card = dynamic_cast<const ExcerptCardNode*>(engine.findNode(id));
+    failed += check(card && card->isNote() && card->sourceDocId().empty() &&
+                        card->textSnippet() == noteText && !state.selectedEdgeId,
+                    "Note is selected, has no source and preserves exact UTF-8 and whitespace");
+    failed += check(card && card->bounds().w == NoteLayout::DefaultWidth &&
+                        card->bounds().h == NoteLayout::height(noteText, NoteLayout::DefaultWidth) &&
+                        WorkspaceInteraction::hitTestNodeAtWorldPoint(engine, origin) == card,
+                    "Inserted note is indexed at the requested position with wrapped bounds");
+    failed += check(history.undo() && !engine.findNode(id) && history.redo() &&
+                        engine.findNode(id),
+                    "One canvas undo and redo preserves pasted note identity");
+    failed += check(WorkspaceInteraction::insertNote(state, engine, origin, noteText, &history) &&
+                        state.selectedNodeId != id,
+                    "Pasting twice creates distinct cards");
+    const auto visible = engine.queryVisibleNodes({-150, 180, 600, 600});
+    failed += check(visible.size() == 2 &&
+                        WorkspaceInteraction::hitTestNodeAtWorldPoint(engine, origin) == visible.back(),
+                    "A click targets the last painted overlapping note");
+    auto* original = dynamic_cast<ExcerptCardNode*>(engine.findNode(id));
+    original->setColor({222, 245, 227, 255});
+    engine.setNodeBounds(id, {origin.x, origin.y, 220, NoteLayout::height(noteText, 220)});
+    engine.createInkLink(id, *state.selectedNodeId, {30, 144, 255, 255});
+    failed += check(WorkspaceInteraction::insertNote(state, engine, {0, 0}, noteText, &history,
+                                                     original),
+                    "Duplicate a styled note");
+    const auto* duplicate =
+        dynamic_cast<const ExcerptCardNode*>(engine.findNode(*state.selectedNodeId));
+    failed += check(duplicate && duplicate->id() != id && duplicate->textSnippet() == noteText &&
+                        duplicate->color().r == 222 && duplicate->bounds().w == 220 &&
+                        engine.getConnectedEdges(duplicate->id()).empty() && history.undo() &&
+                        engine.getConnectedEdges(id).size() == 1,
+                    "Duplicates preserve styling and width without copying links");
+    return failed;
+}
+
+// Only run with --clipboard on an isolated display (xvfb-run).
+int testClipboard() {
+    gtk_init(nullptr, nullptr);
+    int failed = 0;
+    FluidCoreEngine engine("clipboard");
+    WorkspaceState state;
+    state.viewport = {100, -25, 0.5};
+    auto* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    auto* area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(area, 400, 300);
+    gtk_container_add(GTK_CONTAINER(window), area);
+    gtk_widget_show_all(window);
+    auto* display = gtk_widget_get_display(area);
+    auto* pointer = gdk_seat_get_pointer(gdk_display_get_default_seat(display));
+    int left, top;
+    gdk_window_get_origin(gtk_widget_get_window(area), &left, &top);
+    auto pointAt = [&](int x, int y) {
+        gdk_device_warp(pointer, gtk_widget_get_screen(area), left + x, top + y);
+        gdk_display_sync(display);
+    };
+    auto* clipboard = gtk_widget_get_clipboard(area, GDK_SELECTION_CLIPBOARD);
+    auto send = +[](GtkClipboard*, GtkSelectionData* data, guint info, gpointer toHide) {
+        if (toHide)
+            gtk_widget_hide(GTK_WIDGET(toHide));
+        const char* bytes = info == 0 ? "<p>Ignore HTML</p>" : noteText.c_str();
+        if (info == 2)
+            bytes = "  \n\n";
+        gtk_selection_data_set(data, gtk_selection_data_get_target(data), 8,
+                               reinterpret_cast<const guchar*>(bytes), std::strlen(bytes));
+    };
+    GtkTargetEntry targets[] = {{const_cast<char*>("text/html"), 0, 0},
+                                {const_cast<char*>("UTF8_STRING"), 0, 1}};
+    for (const char* mime : {"UTF8_STRING", "text/plain", "text/plain;charset=UTF-8",
+                             "text/plain;charset=utf-8"}) {
+        targets[1].target = const_cast<char*>(mime);
+        gtk_clipboard_set_with_data(clipboard, targets, 2, send, nullptr, nullptr);
+        failed += check(WorkspaceInteraction::clipboardText(clipboard) == noteText, mime);
+    }
+    GtkTargetEntry alternatives[] = {{const_cast<char*>("UTF8_STRING"), 0, 2},
+                                     {const_cast<char*>("text/plain"), 0, 1}};
+    gtk_clipboard_set_with_data(clipboard, alternatives, 2, send, nullptr, nullptr);
+    failed += check(WorkspaceInteraction::clipboardText(clipboard) == "  \n\n",
+                    "Whitespace-only paste is valid in the editor");
+    failed += check(WorkspaceInteraction::clipboardText(clipboard, true) == noteText,
+                    "Canvas paste prefers the first usable plain format over whitespace");
+    gtk_clipboard_set_with_data(clipboard, targets, 2, send, nullptr, nullptr);
+    pointAt(420, 30);
+    failed += check(WorkspaceInteraction::pasteText(state, engine, area),
+                    "Canvas paste also works with the pointer outside the canvas");
+    const auto centered = engine.getNodeBounds(state.selectedNodeId.value_or(""));
+    const auto center = state.viewport.screenToWorld(200, 150);
+    failed += check(centered.x + centered.w / 2 == center.x &&
+                        centered.y + NoteLayout::MinHeight / 2 == center.y,
+                    "Off-canvas paste centers the start of the note in the viewport");
+    pointAt(50, 100);
+    failed += check(WorkspaceInteraction::pasteText(state, engine, area),
+                    "Canvas paste consumes mixed HTML and text clipboard");
+    const auto id = state.selectedNodeId.value_or("");
+    const auto* note = dynamic_cast<const ExcerptCardNode*>(engine.findNode(id));
+    failed += check(note && note->isNote() && note->textSnippet() == noteText,
+                    "Only plain text is inserted into the card");
+    failed += check(note && note->bounds().x == 200 && note->bounds().y == 175,
+                    "Pointer position is transformed through pan and zoom");
+    gtk_clipboard_set_with_data(clipboard, targets, 1, send, nullptr, nullptr);
+    failed += check(!WorkspaceInteraction::pasteText(state, engine, area),
+                    "HTML alone does not create notes");
+    gtk_clipboard_set_text(clipboard, " \t\n", -1);
+    failed += check(!WorkspaceInteraction::pasteText(state, engine, area),
+                    "Whitespace leaves image fallback available");
+    auto* pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 2, 2);
+    gdk_pixbuf_fill(pixbuf, 0x0000ffff);
+    gtk_clipboard_set_image(clipboard, pixbuf);
+    g_object_unref(pixbuf);
+    failed += check(!WorkspaceInteraction::pasteText(state, engine, area) &&
+                        gtk_clipboard_wait_is_image_available(clipboard) &&
+                        state.selectedNodeId == id,
+                    "Image-only clipboard remains available to the image paste handler");
+    gtk_clipboard_set_with_data(clipboard, targets, 2, send, nullptr, area);
+    failed += check(WorkspaceInteraction::pasteText(state, engine, area) &&
+                        !gtk_widget_get_mapped(area) && state.selectedNodeId == id,
+                    "A canvas hidden while waiting for clipboard data cancels the paste");
+    gtk_clipboard_clear(clipboard);
+    gtk_widget_destroy(window);
+    return failed;
+}
+
 int testAssetImageHelpers() {
     int failed = 0;
 
@@ -125,11 +268,14 @@ int testAssetImageHelpers() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--clipboard")
+        return testClipboard();
     int failed = 0;
     failed += testCoordinateTransforms();
     failed += testMinimapHitTestAndRect();
     failed += testSpatialHitTesting();
+    failed += testNoteInsertion();
     failed += testAssetImageHelpers();
 
     if (failed == 0) {

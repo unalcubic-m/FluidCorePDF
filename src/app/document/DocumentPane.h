@@ -66,7 +66,8 @@ class DocumentPane {
     std::size_t currentPage() const;
 
     bool save() { return saveAnnotations(); }
-    bool saveAnnotations();
+    bool saveAnnotations(std::string* error = nullptr);
+    bool annotationLoadFailed() const { return m_annotationLoadFailed; }
 
     bool undo();
     bool redo();
@@ -203,6 +204,7 @@ class DocumentPane {
 
     std::string m_pdfPath;
     std::string m_companionPath;
+    bool m_annotationLoadFailed = false;
     std::string m_docId = "doc-primary";
 
     GtkWidget* m_viewOverlay = nullptr;

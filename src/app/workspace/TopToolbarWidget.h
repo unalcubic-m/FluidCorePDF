@@ -58,6 +58,8 @@ class TopToolbarWidget {
     GtkWidget* m_cropIcon = nullptr;
     GtkWidget* m_connectorBtn = nullptr;
     GtkWidget* m_connectorIcon = nullptr;
+    GtkWidget* m_textBtn = nullptr;
+    GtkWidget* m_textIcon = nullptr;
 
     // Inking property buttons & popovers
     GtkWidget* m_inkingSep = nullptr;

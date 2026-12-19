@@ -254,6 +254,8 @@ void DocumentPane::closeDocument() {
                          MemoryTelemetry::formatMB(absDocDelta) + ")");
     m_pdfPath.clear();
     m_companionPath.clear();
+    m_annotationLoadFailed = false;
+    m_annotationStore.clear();
     m_layoutWidth = 0.0;
     m_layoutHeight = 0.0;
     m_rawDocHeight = 0.0;
@@ -269,12 +271,13 @@ bool DocumentPane::loadCompanionAnnotations(const std::string& companionPath) {
     if (companionPath.empty()) {
         return true;
     }
-    std::string err;
-    bool ok = m_annotationStore.loadAnnotations(companionPath, &err);
+    m_annotationLoadFailed = !m_annotationStore.loadAnnotations(companionPath);
+    if (m_annotationLoadFailed)
+        m_annotationStore.clear();
     if (m_area && GTK_IS_WIDGET(m_area)) {
         gtk_widget_queue_draw(m_area);
     }
-    return ok;
+    return !m_annotationLoadFailed;
 }
 
 bool DocumentPane::loadDocument(const std::string& pdfPath, const std::string& docId,
@@ -446,7 +449,7 @@ bool DocumentPane::loadDocument(const std::string& pdfPath, const std::string& d
                      this);
 
     // Auto-load companion .xopp if present
-    m_annotationStore.loadAnnotations(m_pdfPath);
+    m_annotationLoadFailed = !m_annotationStore.loadAnnotations(m_pdfPath);
 
     m_hasPendingInitialPage = false;
     m_pendingInitialPage = 0;
@@ -1385,12 +1388,20 @@ void DocumentPane::setStrokeWidth(double width) {
     }
 }
 
-bool DocumentPane::saveAnnotations() {
+bool DocumentPane::saveAnnotations(std::string* error) {
+    // A canvas-only save must never overwrite a companion that failed to load.
+    if (m_annotationLoadFailed) {
+        if (m_annotationStore.strokes().empty())
+            return true;
+        if (error)
+            *error = "New PDF ink could not be saved. Repair the unreadable .xopp file first.";
+        return false;
+    }
     const std::string target = !m_companionPath.empty() ? m_companionPath : m_pdfPath;
     if (target.empty()) {
         return true; // No active PDF document or companion; saving annotations is a no-op success
     }
-    return m_annotationStore.saveAnnotations(target);
+    return m_annotationStore.saveAnnotations(target, error);
 }
 
 bool DocumentPane::undo() {
