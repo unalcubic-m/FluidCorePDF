@@ -159,6 +159,36 @@ int testExcerptPayloadSerialization() {
     return failures;
 }
 
+int testPersonalNote() {
+    int failures = 0;
+    const Rectangle bounds{-143.25, 511.5, 312, 132};
+    const std::string text = "İmplant yükü\n\nμ σ Δ ± ° × α β ≤ ≥ → N·cm MPa";
+    auto note = ExcerptCardNode::makeNote("note-1", bounds, text);
+    constexpr auto paper = ExcerptCardNode::kDefaultNoteColor;
+    failures += check(note->color().r == paper.r && note->color().g == paper.g &&
+                          note->color().b == paper.b && note->color().a == paper.a,
+                      "new notes use the default paper color");
+    note->setColor({200, 230, 254, 255});
+    note->setCreationTimestamp(2000);
+    note->addTag("implant");
+    auto copy = note->clone();
+    note->setTextSnippet("Revised");
+    auto* snapshot = dynamic_cast<ExcerptCardNode*>(copy.get());
+    failures += check(snapshot && snapshot->isNote(), "snapshot retained note type");
+    if (snapshot) {
+        failures += check(!snapshot->isImageExcerpt() && snapshot->sourceDocId().empty(),
+                          "personal note is independent of a document");
+        failures += check(snapshot->textSnippet() == text && snapshot->id() == "note-1",
+                          "snapshot keeps original UTF-8 and identity");
+        failures += check(rectClose(snapshot->bounds(), bounds) && snapshot->color().g == 230 &&
+                              snapshot->hasTag("implant") && snapshot->creationTimestamp() == 2000,
+                          "snapshot retained geometry, color and metadata");
+    }
+    ExcerptCardNode legacy("excerpt", bounds, "", 0, {}, text);
+    failures += check(!legacy.isNote(), "missing source alone does not imply a personal note");
+    return failures;
+}
+
 int testExcerptCardAspectRatioGeometry() {
     int failures = 0;
     std::cout << "Running testExcerptCardAspectRatioGeometry...\n";
@@ -298,6 +328,7 @@ int testWorkspaceCommandsUndoRedo() {
 int main() {
     int totalFailures = 0;
     totalFailures += testExcerptCardNodeProperties();
+    totalFailures += testPersonalNote();
     totalFailures += testExcerptPayloadSerialization();
     totalFailures += testExcerptCardAspectRatioGeometry();
     totalFailures += testWorkspaceCommandsUndoRedo();

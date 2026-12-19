@@ -1,4 +1,5 @@
 #include "undo/UndoStack.h"
+#include "FluidCoreEngine.h"
 #include "storage/AnnotationStore.h"
 #include "undo/AnnotationCommands.h"
 #include "undo/Command.h"
@@ -283,6 +284,189 @@ void testWorkspaceResizeNodeCommand() {
     std::cout << "[PASS] testWorkspaceResizeNodeCommand\n";
 }
 
+void testNoteHistory() {
+    using FluidCore::Color;
+    using FluidCore::EditNoteCommand;
+    using FluidCore::ExcerptCardNode;
+    using FluidCore::Rectangle;
+
+    FluidCore::FluidCoreEngine engine("project");
+    auto& model = engine.workspaceModel();
+    auto& graph = engine.graphTopology();
+    UndoStack history;
+    const Color paper{255, 246, 203, 255};
+    const Color blue{210, 228, 255, 255};
+    const std::string original = "ğ Ğ ü Ü ş Ş ı İ ö Ö ç Ç";
+    const std::string edited = original + "\n\nμ σ Δ ± ° × α β ≤ ≥ → N·cm MPa";
+    const Rectangle initial{0, 0, 320, 80};
+    auto note = [&] { return dynamic_cast<ExcerptCardNode*>(model.find("note")); };
+    expect(history.pushAndExecute(std::make_unique<FluidCore::InsertNodeCommand>(
+               model, ExcerptCardNode::makeNote("note", initial, original, paper))),
+           "insert note");
+    expect(history.undo() && !note(), "undo removes new note");
+    expect(history.redo() && note() && note()->isNote() && note()->textSnippet() == original,
+           "redo preserves note identity and Turkish text");
+
+    model.insert(ExcerptCardNode::makeNote("peer", {1024, 1024, 320, 80}, "Another note"));
+    model.insert(std::make_unique<ExcerptCardNode>(
+        "crop", Rectangle{1024, 0, 320, 80}, "paper", 0, Rectangle{0, 0, 1, 1}, "", true));
+    model.insert(std::make_unique<ExcerptCardNode>(
+        "quote", Rectangle{0, 1024, 320, 80}, "paper", 0, Rectangle{0, 0, 1, 1}, "Source"));
+    expect(!history.pushAndExecute(
+               std::make_unique<EditNoteCommand>(model, "quote", edited, 180, blue)),
+           "a PDF excerpt cannot be edited as a note");
+
+    auto linkCards = [&](const char* from, const char* to) {
+        expect(history.pushAndExecute(
+                   std::make_unique<FluidCore::CreateInkLinkCommand>(graph, from, to)),
+               "create connector");
+        const auto edge = graph.findEdgeBetween(from, to);
+        expect(edge && edge->sourceNodeId == from && edge->targetNodeId == to, "edge direction");
+        return edge->id;
+    };
+    const auto toCrop = linkCards("note", "crop");
+    const auto toQuote = linkCards("note", "quote");
+    const auto toNote = linkCards("note", "peer");
+    const auto fromCrop = linkCards("crop", "peer");
+    auto start = [&](const std::string& id) {
+        const auto curve = engine.getEdgeGeometry(id);
+        expect(curve.controlPoints.size() == 4, "connector geometry available");
+        return curve.controlPoints.front();
+    };
+    const Rectangle lowerLine{20, 160, 1, 1};
+    expect(start(toQuote).y == 80 && model.visibleIn(lowerLine).empty(), "initial height");
+    expect(history.pushAndExecute(
+               std::make_unique<EditNoteCommand>(model, "note", edited, 180, blue)),
+           "edit note");
+    expect(note()->textSnippet() == edited && note()->color().r == blue.r &&
+               start(toQuote).y == 180 && model.visibleIn(lowerLine).size() == 1,
+           "edit changes text, color, edge endpoint and spatial index together");
+    expect(history.undo() && note()->textSnippet() == original && note()->color().r == paper.r &&
+               start(toQuote).y == 80 && model.visibleIn(lowerLine).empty(),
+           "undo edit restores text, color, geometry and index");
+    expect(history.redo() && note()->textSnippet() == edited && start(toQuote).y == 180,
+           "redo edit preserves blank lines and symbols");
+
+    expect(history.pushAndExecute(std::make_unique<MoveNodeCommand>(
+               model, "note", model.positionOf("note"), FluidCore::Point{64, 64})),
+           "move note");
+    expect(start(toCrop).x == 384 && model.visibleIn(lowerLine).empty(),
+           "move updates connector and removes old index entry");
+    const Rectangle resized{64, 64, 180, 300};
+    expect(history.pushAndExecute(std::make_unique<ResizeNodeCommand>(
+               model, "note", model.boundsOf("note"), resized)),
+           "resize note");
+    expect(start(toCrop).x == 244 && model.visibleIn({100, 350, 1, 1}).size() == 1,
+           "width and wrapped height update connector and index");
+    expect(history.undo() && start(toCrop).x == 384 && history.undo() && start(toCrop).x == 320,
+           "undo resize and move");
+    expect(history.redo() && history.redo() && start(toCrop).x == 244, "redo move and resize");
+
+    expect(FluidCore::deleteNodeWithEdges(history, model, graph, "note"), "delete note");
+    expect(!note() && graph.edgeCount() == 1 && graph.findEdge(fromCrop),
+           "deletion removes incident edges only");
+    expect(history.undo() && note() && note()->isNote() && note()->textSnippet() == edited &&
+               graph.findEdge(toNote) && graph.findEdge(toQuote) && start(toCrop).x == 244,
+           "undo deletion restores note and edge IDs atomically");
+    expect(history.redo() && !note() && graph.edgeCount() == 1, "redo deletion");
+    while (history.canUndo()) {
+        expect(history.undo(), "older commands still apply to the restored clone");
+    }
+    expect(!note() && graph.edgeCount() == 0 && history.estimatedSizeBytes() == 0,
+           "rewinding removes note, connectors and undo charges");
+    while (history.canRedo()) {
+        expect(history.redo(), "replay entire note history");
+    }
+    expect(!note() && graph.edgeCount() == 1 && graph.findEdge(fromCrop),
+           "replaying preserves unrelated edge");
+    std::cout << "[PASS] testNoteHistory\n";
+}
+
+void testStackEdgeCleanup() {
+    using FluidCore::CardStackNode;
+    using FluidCore::ExcerptCardNode;
+    using FluidCore::Rectangle;
+    using FluidCore::deleteNodeWithEdges;
+
+    WorkspaceModel model("project");
+    FluidCore::GraphTopology graph;
+    UndoStack history;
+    const Rectangle box{0, 0, 240, 100};
+    model.insert(ExcerptCardNode::makeNote("note", box, "Figure explanation"));
+    auto stack = std::make_unique<CardStackNode>("stack");
+    stack->addChild(std::make_unique<ExcerptCardNode>("crop", box, "pdf", 0, box, "", true));
+    stack->addChild(std::make_unique<ExcerptCardNode>("quote", box, "pdf", 0, box, "Source"));
+    model.insert(std::move(stack));
+    const auto image = graph.addEdge("note", "crop");
+    const auto text = graph.addEdge("quote", "note");
+    const auto internal = graph.addEdge("crop", "quote");
+    const auto parent = graph.addEdge("note", "stack");
+    expect(FluidCore::extractChildWithEdges(history, model, graph, "stack", "crop", {420, 120}) &&
+               model.find("crop") && model.positionOf("crop").x == 420 && model.find("quote") &&
+               !model.find("stack") && !graph.findEdge(parent) && graph.findEdge(image) &&
+               graph.findEdge(text) && graph.findEdge(internal),
+           "dragging a card out drops only the dissolved stack's connectors");
+    expect(history.undo() && model.find("stack") && !model.find("crop") && graph.findEdge(parent),
+           "one undo restores the stack and its note connector");
+    expect(history.redo() && !graph.findEdge(parent) && graph.edgeCount() == 3 && history.undo(),
+           "redo repeats extraction and edge cleanup");
+
+    expect(deleteNodeWithEdges(history, model, graph, "crop") && model.find("quote") &&
+               !model.find("stack") && graph.edgeCount() == 1 && graph.findEdge(text),
+           "deleting a child removes its links and those of the dissolved stack");
+    expect(history.undo() && graph.edgeCount() == 4 && graph.findEdge(parent),
+           "undo restores the dissolved stack and its links");
+
+    model.insert(std::make_unique<ExcerptCardNode>("other", box, "pdf", 1, box, "Other"));
+    FluidCore::StackMergeCommand nest(model, "stack", "other", "outer");
+    expect(nest.execute(), "nest a stack of excerpts");
+    expect(deleteNodeWithEdges(history, model, graph, "crop") && graph.edgeCount() == 2 &&
+               graph.findEdge(parent) && graph.findEdge(text),
+           "removing a nested child keeps the surviving stacks' edges");
+    expect(history.undo(), "undo nested child deletion");
+    const auto* restored = dynamic_cast<const CardStackNode*>(model.findRecursive("stack"));
+    expect(restored && restored->childCount() == 2 && restored->children().front()->id() == "crop",
+           "undo restores nesting and order");
+    expect(deleteNodeWithEdges(history, model, graph, "outer") && graph.edgeCount() == 0 &&
+               !model.findRecursive("crop") && model.find("note"),
+           "stack deletion removes external and child-to-child links once");
+    expect(history.undo() && model.findRecursive("crop") && graph.findEdge(internal) &&
+               graph.findEdge(image) && graph.findEdge(text) && graph.findEdge(parent),
+           "undo restores nested cards and original edge IDs");
+    expect(history.redo() && graph.edgeCount() == 0, "redo removes nested links again");
+}
+
+void testLongNoteHistoryBudget() {
+    WorkspaceModel model("project");
+    UndoStack history(100, 2048);
+    const std::string text(4096, 'x');
+    history.pushAndExecute(std::make_unique<FluidCore::InsertNodeCommand>(
+        model, FluidCore::ExcerptCardNode::makeNote("long", {0, 0, 320, 1200}, text)));
+    expect(history.estimatedSizeBytes() >= text.size(), "insert charges for pasted text");
+    history.pushAndExecute(std::make_unique<FluidCore::EditNoteCommand>(
+        model, "long", text + "y", 1200, FluidCore::Color{}));
+    expect(history.undoCount() == 1 && history.estimatedSizeBytes() >= text.size() * 2,
+           "large edit counts previous and new text, evicting older history");
+    history.pushAndExecute(std::make_unique<FluidCore::RemoveNodeCommand>(model, "long"));
+    expect(history.undoCount() == 1 && history.estimatedSizeBytes() >= text.size(),
+           "delete charges for the saved text");
+    expect(history.undo() && model.find("long"), "latest action remains reversible");
+}
+
+void testNestedNoteEdit() {
+    WorkspaceModel model("project");
+    auto stack = std::make_unique<FluidCore::CardStackNode>("stack");
+    stack->addChild(FluidCore::ExcerptCardNode::makeNote("child", {0, 0, 320, 80}, "Draft"));
+    model.insert(std::move(stack));
+    const FluidCore::Rectangle lowerLine{20, 160, 1, 1};
+    FluidCore::EditNoteCommand edit(model, "child", "Draft\n\nSecond paragraph", 180, {});
+    expect(model.visibleIn(lowerLine).empty() && edit.execute(), "edit a nested note");
+    const auto visible = model.visibleIn(lowerLine);
+    expect(visible.size() == 1 && visible.front()->id() == "stack",
+           "the spatial index tracks the container of a nested note");
+    expect(edit.undo() && model.visibleIn(lowerLine).empty(), "restore the container bounds");
+}
+
 void testUndoRedoByteTracking() {
     UndoStack stack(100, 1000); // Max bytes: 1000
     AnnotationStore store;
@@ -508,6 +692,22 @@ void testCreateInkLinkAndRemoveEdgeCommands() {
     expect(graph.edgeCount() == 1, "edge restored on redo");
     expect(graph.findEdgeBetween("node-A", "node-B").has_value(), "edge present after redo");
 
+    // A second connection in reverse promotes the existing edge in place.
+    stack.pushAndExecute(
+        std::make_unique<FluidCore::CreateInkLinkCommand>(graph, "node-B", "node-A"));
+    const auto promoted = graph.findEdge(edgeId);
+    expect(promoted && promoted->direction == FluidCore::EdgeDirection::Bidirectional,
+           "reverse connection promotes the edge");
+    expect(stack.undo(), "undo promotion");
+    const auto original = graph.findEdge(edgeId);
+    expect(original && original->direction == FluidCore::EdgeDirection::Forward &&
+               original->strokeWidth == 2.5 && original->color.r == 255,
+           "undo preserves the original edge, direction and style");
+    expect(stack.redo(), "redo promotion");
+    const auto redone = graph.findEdge(edgeId);
+    expect(redone && redone->direction == FluidCore::EdgeDirection::Bidirectional,
+           "redo promotes the original edge again");
+
     // Test RemoveEdgeCommand
     stack.pushAndExecute(std::make_unique<FluidCore::RemoveEdgeCommand>(graph, edgeId));
     expect(graph.edgeCount() == 0, "edge removed via RemoveEdgeCommand");
@@ -530,6 +730,10 @@ int main() {
     testAnnotationCommands();
     testWorkspaceMoveNodeCommand();
     testWorkspaceResizeNodeCommand();
+    testNoteHistory();
+    testStackEdgeCleanup();
+    testLongNoteHistoryBudget();
+    testNestedNoteEdit();
     testUndoRedoByteTracking();
     testAddStrokeAutoIdRedo();
     testMacroNestedAndDepthCounting();

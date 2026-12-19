@@ -36,8 +36,13 @@ std::string getExcerptTitleOrSnippet(const WorkspaceNode& node) {
         if (!excerpt->textSnippet().empty()) {
             std::string snip = excerpt->textSnippet();
             if (snip.size() > 40) {
-                snip = snip.substr(0, 37) + "...";
+                // A connector label must never end in a partial UTF-8 code point.
+                size_t end = 37;
+                while (end && (static_cast<unsigned char>(snip[end]) & 0xc0) == 0x80)
+                    --end;
+                snip = snip.substr(0, end) + "...";
             }
+            std::replace(snip.begin(), snip.end(), '\n', ' ');
             return snip;
         }
         if (excerpt->isImageExcerpt()) {
@@ -256,6 +261,8 @@ void WorkspaceExportEngine::formatExcerptCard(const ExcerptCardNode& card,
         return;
     }
 
+    if (card.isNote())
+        out += "> **Personal note**\n>\n";
     std::string snippet = card.textSnippet().empty() ? "(Empty excerpt)" : card.textSnippet();
     // Split multiline snippets for clean blockquote formatting
     std::istringstream stream(snippet);
@@ -264,7 +271,7 @@ void WorkspaceExportEngine::formatExcerptCard(const ExcerptCardNode& card,
         out += "> " + line + "\n";
     }
 
-    if (options.includeSourceCitations) {
+    if (!card.isNote() && options.includeSourceCitations) {
         out += ">\n> — *Source: `" + card.sourceDocId() + "` (Page " +
                std::to_string(card.sourcePageNo() + 1) + ")*";
         if (options.includeTags && !card.tags().empty()) {

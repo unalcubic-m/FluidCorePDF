@@ -26,15 +26,23 @@ ExcerptCardNode::ExcerptCardNode(std::string id, Rectangle bounds, std::string s
     : m_id(std::move(id)), m_bounds(bounds), m_sourceDocId(std::move(sourceDocId)),
       m_sourcePageNo(sourcePageNo),
       m_sourceNormalizedRect(clampNormalizedRect(sourceNormalizedRect)),
-      m_textSnippet(std::move(textSnippet)), m_isImageExcerpt(isImageExcerpt), m_color(color),
-      m_creationTimestamp(creationTimestamp) {}
+      m_textSnippet(std::move(textSnippet)), m_kind(isImageExcerpt ? Kind::Image : Kind::Text),
+      m_color(color), m_creationTimestamp(creationTimestamp) {}
+
+ExcerptCardNode::ExcerptCardNode(std::string id, Rectangle bounds, std::string text, Color color,
+                                 uint64_t creationTimestamp)
+    : m_id(std::move(id)), m_bounds(bounds), m_textSnippet(std::move(text)), m_kind(Kind::Note),
+      m_color(color), m_creationTimestamp(creationTimestamp) {}
+
+std::unique_ptr<ExcerptCardNode> ExcerptCardNode::makeNote(std::string id, Rectangle bounds,
+                                                           std::string text, Color color,
+                                                           uint64_t creationTimestamp) {
+    return std::unique_ptr<ExcerptCardNode>(
+        new ExcerptCardNode(std::move(id), bounds, std::move(text), color, creationTimestamp));
+}
 
 std::unique_ptr<WorkspaceNode> ExcerptCardNode::clone() const {
-    auto copy = std::make_unique<ExcerptCardNode>(m_id, m_bounds, m_sourceDocId, m_sourcePageNo,
-                                                  m_sourceNormalizedRect, m_textSnippet,
-                                                  m_isImageExcerpt, m_color, m_creationTimestamp);
-    copy->setTags(m_tags);
-    return copy;
+    return std::make_unique<ExcerptCardNode>(*this);
 }
 
 void ExcerptCardNode::setSourceNormalizedRect(const Rectangle& rect) {

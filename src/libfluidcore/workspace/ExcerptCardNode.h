@@ -9,7 +9,7 @@
 namespace FluidCore {
 
 // Spatial Excerpt Card placed on the infinite workspace canvas (specs/integration.md §2, TRD §3.4).
-// Represents extracted text snippets or lassoed image regions from source PDF documents.
+// Represents a text/image excerpt with a source, or an independent personal note.
 // Pure C++ domain model with zero Poppler/Cairo/GTK dependencies (ADR-0001).
 class ExcerptCardNode final : public WorkspaceNode {
   public:
@@ -17,6 +17,11 @@ class ExcerptCardNode final : public WorkspaceNode {
                     Rectangle sourceNormalizedRect, std::string textSnippet = "",
                     bool isImageExcerpt = false, Color color = {255, 255, 255, 255},
                     uint64_t creationTimestamp = 0);
+
+    static constexpr Color kDefaultNoteColor{255, 246, 203, 255};
+    static std::unique_ptr<ExcerptCardNode>
+    makeNote(std::string id, Rectangle bounds, std::string text, Color color = kDefaultNoteColor,
+             uint64_t creationTimestamp = 0);
 
     ~ExcerptCardNode() override = default;
 
@@ -42,8 +47,12 @@ class ExcerptCardNode final : public WorkspaceNode {
     const std::string& textSnippet() const { return m_textSnippet; }
     void setTextSnippet(std::string text) { m_textSnippet = std::move(text); }
 
-    bool isImageExcerpt() const { return m_isImageExcerpt; }
-    void setIsImageExcerpt(bool isImage) { m_isImageExcerpt = isImage; }
+    bool isNote() const { return m_kind == Kind::Note; }
+    bool isImageExcerpt() const { return m_kind == Kind::Image; }
+    void setIsImageExcerpt(bool isImage) {
+        if (!isNote())
+            m_kind = isImage ? Kind::Image : Kind::Text;
+    }
 
     Color color() const { return m_color; }
     void setColor(const Color& color) { m_color = color; }
@@ -57,13 +66,18 @@ class ExcerptCardNode final : public WorkspaceNode {
     void setCreationTimestamp(uint64_t timestamp) { m_creationTimestamp = timestamp; }
 
   private:
+    enum class Kind { Text, Image, Note };
+
+    ExcerptCardNode(std::string id, Rectangle bounds, std::string text, Color color,
+                    uint64_t creationTimestamp);
+
     std::string m_id;
     Rectangle m_bounds;
     std::string m_sourceDocId;
     size_t m_sourcePageNo = 0;
     Rectangle m_sourceNormalizedRect{0.0, 0.0, 1.0, 1.0};
     std::string m_textSnippet;
-    bool m_isImageExcerpt = false;
+    Kind m_kind;
     Color m_color{255, 255, 255, 255};
     std::vector<std::string> m_tags;
     uint64_t m_creationTimestamp = 0;

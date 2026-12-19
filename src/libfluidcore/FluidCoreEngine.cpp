@@ -12,6 +12,15 @@
 
 namespace FluidCore {
 
+namespace {
+
+bool isNote(const WorkspaceNode* node) {
+    const auto* card = dynamic_cast<const ExcerptCardNode*>(node);
+    return card && card->isNote();
+}
+
+} // namespace
+
 FluidCoreEngine::FluidCoreEngine(std::string projectId) : m_model(std::move(projectId)) {}
 
 void FluidCoreEngine::registerDocumentGeometry(const std::string& docId,
@@ -105,6 +114,8 @@ Rectangle FluidCoreEngine::getWorkspaceBounds() const {
 
 SnapResult FluidCoreEngine::solveSnap(const Rectangle& dragBounds, double snapThreshold,
                                       const std::string& ignoreId) const {
+    // A stack assigns its own width to every child, invalidating a note's wrapped layout.
+    const bool draggingNote = isNote(m_model.find(ignoreId));
     std::vector<CandidateTarget> candidates;
     for (const auto& id : m_model.allNodeIds()) {
         if (!ignoreId.empty() && id == ignoreId) {
@@ -114,7 +125,7 @@ SnapResult FluidCoreEngine::solveSnap(const Rectangle& dragBounds, double snapTh
         if (!node)
             continue;
         const bool isStack = (dynamic_cast<const CardStackNode*>(node) != nullptr);
-        candidates.push_back(CandidateTarget{id, node->bounds(), isStack});
+        candidates.push_back({id, node->bounds(), isStack, !draggingNote && !isNote(node)});
     }
 
     return PhysicsSolver::solveSnap(dragBounds, candidates, snapThreshold,
@@ -125,7 +136,7 @@ std::string FluidCoreEngine::mergeNodesIntoStack(const std::string& sourceNodeId
                                                  const std::string& targetNodeId) {
     auto* srcNode = m_model.find(sourceNodeId);
     auto* dstNode = m_model.find(targetNodeId);
-    if (!srcNode || !dstNode) {
+    if (!srcNode || !dstNode || isNote(srcNode) || isNote(dstNode)) {
         return {};
     }
 
@@ -319,6 +330,8 @@ bool FluidCoreEngine::saveProjectWithError(std::string* error) {
             if (!node)
                 return;
             if (const auto* card = dynamic_cast<const ExcerptCardNode*>(node)) {
+                if (card->isNote())
+                    return;
                 const std::string& cardDocId = card->sourceDocId();
                 if (!cardDocId.empty() &&
                     registeredDocIds.find(cardDocId) == registeredDocIds.end()) {

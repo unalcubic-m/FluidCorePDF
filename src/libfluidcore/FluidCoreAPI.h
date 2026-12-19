@@ -106,6 +106,7 @@ struct CandidateTarget {
     std::string id;
     Rectangle bounds;
     bool isStack = false;
+    bool allowStackMerge = true;
 };
 
 struct SnapResult {

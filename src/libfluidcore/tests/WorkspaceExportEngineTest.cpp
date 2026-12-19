@@ -200,6 +200,21 @@ void testOptionTogglesAndFileExport() {
     std::cout << "[PASS] testOptionTogglesAndFileExport\n";
 }
 
+void testPersonalNotes() {
+    WorkspaceModel model("notes");
+    GraphTopology graph;
+    const std::string firstLine = std::string(36, 'a') + "şekil";
+    model.insert(ExcerptCardNode::makeNote("n1", {0, 0, 320, 90}, firstLine + "\n\nΔσ ≥ 2 MPa"));
+    model.insert(ExcerptCardNode::makeNote("n2", {350, 0, 320, 72}, "Açılı yük"));
+    graph.addEdge("n1", "n2");
+    const auto result = WorkspaceExportEngine::exportToMarkdown(model, graph);
+    assert(result.success);
+    assert(result.markdown.find("**Personal note**") != std::string::npos);
+    assert(result.markdown.find(firstLine + "\n> \n> Δσ ≥ 2 MPa") != std::string::npos);
+    assert(result.markdown.find(std::string(36, 'a') + "...") != std::string::npos);
+    assert(result.markdown.find("Source:") == std::string::npos);
+}
+
 void testFluidCoreEngineIntegration() {
     FluidCoreEngine engine("engine-project");
 
@@ -228,6 +243,7 @@ int main() {
     testHierarchicalStackNesting();
     testRelationalConnectionsAndMermaid();
     testOptionTogglesAndFileExport();
+    testPersonalNotes();
     testFluidCoreEngineIntegration();
     std::cout << "All WorkspaceExportEngineTest assertions PASSED (100%).\n";
     return 0;

@@ -804,9 +804,9 @@ bool serializeNodeRecursive(sqlite3* db, const std::string& projectId, const Wor
         insertNodeStmt.reset();
         sqlite3_bind_text(insertNodeStmt.get(), 1, nodeId.c_str(), -1, SQLITE_STATIC);
         sqlite3_bind_text(insertNodeStmt.get(), 2, projectId.c_str(), -1, SQLITE_STATIC);
-        sqlite3_bind_text(insertNodeStmt.get(), 3,
-                          card->isImageExcerpt() ? "IMAGE_CLIP" : "TEXT_EXCERPT", -1,
-                          SQLITE_STATIC);
+        const char* textType = card->isNote() ? "TEXT_BOX" : "TEXT_EXCERPT";
+        sqlite3_bind_text(insertNodeStmt.get(), 3, card->isImageExcerpt() ? "IMAGE_CLIP" : textType,
+                          -1, SQLITE_STATIC);
         sqlite3_bind_double(insertNodeStmt.get(), 4, bounds.x);
         sqlite3_bind_double(insertNodeStmt.get(), 5, bounds.y);
         sqlite3_bind_double(insertNodeStmt.get(), 6, bounds.w);
@@ -817,7 +817,13 @@ bool serializeNodeRecursive(sqlite3* db, const std::string& projectId, const Wor
         } else {
             sqlite3_bind_null(insertNodeStmt.get(), 9);
         }
-        sqlite3_bind_null(insertNodeStmt.get(), 10);   // title
+        // Schema v1 reserves TEXT_BOX. Its own text lives on the node, without a PDF anchor.
+        if (card->isNote()) {
+            sqlite3_bind_text(insertNodeStmt.get(), 10, card->textSnippet().c_str(), -1,
+                              SQLITE_STATIC);
+        } else {
+            sqlite3_bind_null(insertNodeStmt.get(), 10);
+        }
         sqlite3_bind_int(insertNodeStmt.get(), 11, 0); // is_collapsed
         Color c = card->color();
         uint32_t colorU32 = (static_cast<uint32_t>(c.r) << 24) |
@@ -831,29 +837,30 @@ bool serializeNodeRecursive(sqlite3* db, const std::string& projectId, const Wor
         if (!executeOrRollback(insertNodeStmt, "insertNode (ExcerptCard)"))
             return false;
 
-        // Source Anchor
-        insertAnchorStmt.reset();
-        std::string anchorId = "anchor_" + nodeId;
-        Rectangle normRect = card->sourceNormalizedRect();
-        sqlite3_bind_text(insertAnchorStmt.get(), 1, anchorId.c_str(), -1, SQLITE_STATIC);
-        sqlite3_bind_text(insertAnchorStmt.get(), 2, nodeId.c_str(), -1, SQLITE_STATIC);
-        sqlite3_bind_text(insertAnchorStmt.get(), 3, card->sourceDocId().c_str(), -1,
-                          SQLITE_STATIC);
-        sqlite3_bind_int64(insertAnchorStmt.get(), 4,
-                           static_cast<sqlite3_int64>(card->sourcePageNo()));
-        sqlite3_bind_double(insertAnchorStmt.get(), 5, normRect.x);
-        sqlite3_bind_double(insertAnchorStmt.get(), 6, normRect.y);
-        sqlite3_bind_double(insertAnchorStmt.get(), 7, normRect.w);
-        sqlite3_bind_double(insertAnchorStmt.get(), 8, normRect.h);
-        if (!card->textSnippet().empty()) {
-            sqlite3_bind_text(insertAnchorStmt.get(), 9, card->textSnippet().c_str(), -1,
+        if (!card->isNote()) {
+            insertAnchorStmt.reset();
+            std::string anchorId = "anchor_" + nodeId;
+            Rectangle normRect = card->sourceNormalizedRect();
+            sqlite3_bind_text(insertAnchorStmt.get(), 1, anchorId.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(insertAnchorStmt.get(), 2, nodeId.c_str(), -1, SQLITE_STATIC);
+            sqlite3_bind_text(insertAnchorStmt.get(), 3, card->sourceDocId().c_str(), -1,
                               SQLITE_STATIC);
-        } else {
-            sqlite3_bind_null(insertAnchorStmt.get(), 9);
+            sqlite3_bind_int64(insertAnchorStmt.get(), 4,
+                               static_cast<sqlite3_int64>(card->sourcePageNo()));
+            sqlite3_bind_double(insertAnchorStmt.get(), 5, normRect.x);
+            sqlite3_bind_double(insertAnchorStmt.get(), 6, normRect.y);
+            sqlite3_bind_double(insertAnchorStmt.get(), 7, normRect.w);
+            sqlite3_bind_double(insertAnchorStmt.get(), 8, normRect.h);
+            if (!card->textSnippet().empty()) {
+                sqlite3_bind_text(insertAnchorStmt.get(), 9, card->textSnippet().c_str(), -1,
+                                  SQLITE_STATIC);
+            } else {
+                sqlite3_bind_null(insertAnchorStmt.get(), 9);
+            }
+            sqlite3_bind_null(insertAnchorStmt.get(), 10);
+            if (!executeOrRollback(insertAnchorStmt, "insertAnchor"))
+                return false;
         }
-        sqlite3_bind_null(insertAnchorStmt.get(), 10);
-        if (!executeOrRollback(insertAnchorStmt, "insertAnchor"))
-            return false;
 
         // Tags
         for (const std::string& tag : card->tags()) {
@@ -869,7 +876,7 @@ bool serializeNodeRecursive(sqlite3* db, const std::string& projectId, const Wor
             insertEntityTagStmt.reset();
             sqlite3_bind_text(insertEntityTagStmt.get(), 1, tagId.c_str(), -1, SQLITE_STATIC);
             sqlite3_bind_text(insertEntityTagStmt.get(), 2, nodeId.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_text(insertEntityTagStmt.get(), 3, "TEXT_EXCERPT", -1, SQLITE_STATIC);
+            sqlite3_bind_text(insertEntityTagStmt.get(), 3, textType, -1, SQLITE_STATIC);
             if (!executeOrRollback(insertEntityTagStmt, "insertEntityTag"))
                 return false;
         }
@@ -882,9 +889,13 @@ bool serializeNodeRecursive(sqlite3* db, const std::string& projectId, const Wor
         if (!card->textSnippet().empty()) {
             insertFtsStmt.reset();
             sqlite3_bind_text(insertFtsStmt.get(), 1, nodeId.c_str(), -1, SQLITE_STATIC);
-            sqlite3_bind_text(insertFtsStmt.get(), 2, "TEXT_EXCERPT", -1, SQLITE_STATIC);
-            sqlite3_bind_int64(insertFtsStmt.get(), 3,
-                               static_cast<sqlite3_int64>(card->sourcePageNo()));
+            sqlite3_bind_text(insertFtsStmt.get(), 2, textType, -1, SQLITE_STATIC);
+            if (card->isNote()) {
+                sqlite3_bind_null(insertFtsStmt.get(), 3);
+            } else {
+                sqlite3_bind_int64(insertFtsStmt.get(), 3,
+                                   static_cast<sqlite3_int64>(card->sourcePageNo()));
+            }
             sqlite3_bind_text(insertFtsStmt.get(), 4, card->textSnippet().c_str(), -1,
                               SQLITE_STATIC);
             if (!executeOrRollback(insertFtsStmt, "insertFts"))
@@ -1152,9 +1163,12 @@ bool ProjectStore::saveProject(const WorkspaceModel& model, const GraphTopology&
         }
     }
 
-    // Prune nodes that were removed from the workspace model
+    // Only prune rows this reader can load. Unknown types and legacy TEXT_BOX placeholders
+    // must survive saving an older or partially supported project.
     SqliteStatement selectExistingNodes(
-        m_db, "SELECT node_id FROM workspace_nodes WHERE project_id = ?;");
+        m_db, "SELECT node_id FROM workspace_nodes WHERE project_id = ? AND "
+              "(node_type IN ('TEXT_EXCERPT', 'IMAGE_CLIP', 'STACK_HEADER') OR "
+              "(node_type = 'TEXT_BOX' AND title IS NOT NULL));");
     if (selectExistingNodes.isValid()) {
         sqlite3_bind_text(selectExistingNodes.get(), 1, m_metadata.projectId.c_str(), -1,
                           SQLITE_STATIC);
@@ -1244,9 +1258,10 @@ bool ProjectStore::saveProject(const WorkspaceModel& model, const GraphTopology&
         }
     }
 
-    // Prune edges that were removed from the graph
-    SqliteStatement selectExistingEdges(m_db,
-                                        "SELECT edge_id FROM graph_edges WHERE project_id = ?;");
+    // Deleted endpoints already cascade. Keep links to unsupported nodes invisible to this model.
+    SqliteStatement selectExistingEdges(
+        m_db, "SELECT edge_id, source_node_id, target_node_id FROM graph_edges "
+              "WHERE project_id = ?;");
     if (selectExistingEdges.isValid()) {
         sqlite3_bind_text(selectExistingEdges.get(), 1, m_metadata.projectId.c_str(), -1,
                           SQLITE_STATIC);
@@ -1254,8 +1269,14 @@ bool ProjectStore::saveProject(const WorkspaceModel& model, const GraphTopology&
         while (selectExistingEdges.step()) {
             const char* eid =
                 reinterpret_cast<const char*>(sqlite3_column_text(selectExistingEdges.get(), 0));
-            if (eid && currentModelEdgeIds.find(eid) == currentModelEdgeIds.end()) {
-                edgesToDelete.emplace_back(eid);
+            if (eid && !currentModelEdgeIds.contains(eid)) {
+                const auto* src = reinterpret_cast<const char*>(
+                    sqlite3_column_text(selectExistingEdges.get(), 1));
+                const auto* dst = reinterpret_cast<const char*>(
+                    sqlite3_column_text(selectExistingEdges.get(), 2));
+                if (src && dst && currentModelNodeIds.contains(src) &&
+                    currentModelNodeIds.contains(dst))
+                    edgesToDelete.emplace_back(eid);
             }
         }
         if (!edgesToDelete.empty()) {
@@ -1412,8 +1433,13 @@ bool ProjectStore::rehydrate(WorkspaceModel& outModel, GraphTopology& outGraph,
             if (parent)
                 nr.parentStackId = parent;
             const char* tit = reinterpret_cast<const char*>(sqlite3_column_text(nodeStmt.get(), 7));
-            if (tit)
+            if (tit) {
                 nr.title = tit;
+            } else if (nr.nodeType == "TEXT_BOX") {
+                std::cerr << "[ProjectStore] Preserving unreadable TEXT_BOX without a body: "
+                          << nr.nodeId << "\n";
+                continue;
+            }
             nr.isCollapsed = (sqlite3_column_int(nodeStmt.get(), 8) != 0);
             uint32_t colorU32 = static_cast<uint32_t>(sqlite3_column_int64(nodeStmt.get(), 9));
             nr.color.r = static_cast<unsigned char>((colorU32 >> 24) & 0xFF);
@@ -1461,25 +1487,18 @@ bool ProjectStore::rehydrate(WorkspaceModel& outModel, GraphTopology& outGraph,
             }
             stack->recalculateLayout();
             return stack;
-        } else if (nr.nodeType == "TEXT_EXCERPT" || nr.nodeType == "IMAGE_CLIP") {
-            // Excerpt card
-            std::string docId;
-            size_t pageNo = 0;
-            Rectangle normRect{0.0, 0.0, 1.0, 1.0};
-            std::string snippet;
-
-            auto aIt = anchors.find(nr.nodeId);
-            if (aIt != anchors.end()) {
-                docId = aIt->second.docId;
-                pageNo = aIt->second.pageIndex;
-                normRect = aIt->second.normRect;
-                snippet = aIt->second.textSnippet;
+        } else if (nr.nodeType == "TEXT_EXCERPT" || nr.nodeType == "IMAGE_CLIP" ||
+                   nr.nodeType == "TEXT_BOX") {
+            std::unique_ptr<ExcerptCardNode> card;
+            if (nr.nodeType == "TEXT_BOX") {
+                card = ExcerptCardNode::makeNote(nr.nodeId, nr.bounds, nr.title, nr.color,
+                                                 nr.createdAt);
+            } else {
+                const auto& source = anchors[nr.nodeId];
+                card = std::make_unique<ExcerptCardNode>(
+                    nr.nodeId, nr.bounds, source.docId, source.pageIndex, source.normRect,
+                    source.textSnippet, nr.nodeType == "IMAGE_CLIP", nr.color, nr.createdAt);
             }
-
-            bool isImage = (nr.nodeType == "IMAGE_CLIP");
-            auto card =
-                std::make_unique<ExcerptCardNode>(nr.nodeId, nr.bounds, docId, pageNo, normRect,
-                                                  snippet, isImage, nr.color, nr.createdAt);
             auto tagIt = entityTags.find(nr.nodeId);
             if (tagIt != entityTags.end()) {
                 card->setTags(tagIt->second);
@@ -1609,8 +1628,10 @@ bool ProjectStore::rehydrate(WorkspaceModel& outModel, GraphTopology& outGraph,
             if (lbl)
                 edge.label = lbl;
 
-            // Defensive check: Only add edge if both endpoints exist in outModel
-            if (outModel.find(edge.sourceNodeId) && outModel.find(edge.targetNodeId)) {
+            outGraph.reserveEdgeId(edge.id);
+            // Only materialize links whose endpoints this version can display.
+            if (outModel.findRecursive(edge.sourceNodeId) &&
+                outModel.findRecursive(edge.targetNodeId)) {
                 outGraph.addEdge(edge);
             } else {
                 std::cerr << "[ProjectStore] Warning: Skipping edge '" << edge.id

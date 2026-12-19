@@ -1,11 +1,22 @@
 #include "GraphTopology.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 
 namespace FluidCore {
 
 GraphTopology::GraphTopology() = default;
+
+void GraphTopology::reserveEdgeId(const std::string& id) {
+    if (!id.starts_with("edge-"))
+        return;
+    std::size_t number = 0;
+    const auto* end = id.data() + id.size();
+    const auto parsed = std::from_chars(id.data() + 5, end, number);
+    if (parsed.ec == std::errc{} && parsed.ptr == end)
+        m_edgeCounter = std::max(m_edgeCounter, number);
+}
 
 std::optional<GraphEdge> GraphTopology::findEdgeBetween(const std::string& nodeA,
                                                         const std::string& nodeB) const {
@@ -79,7 +90,12 @@ std::string GraphTopology::addEdge(const GraphEdge& edge) {
 
     std::string edgeId = edge.id;
     if (edgeId.empty()) {
-        edgeId = "edge-" + std::to_string(++m_edgeCounter);
+        // Rehydrated edges retain their IDs without advancing the local sequence.
+        do {
+            edgeId = "edge-" + std::to_string(++m_edgeCounter);
+        } while (m_edges.contains(edgeId));
+    } else if (m_edges.contains(edgeId)) {
+        return {};
     }
 
     GraphEdge storedEdge = edge;

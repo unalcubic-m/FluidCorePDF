@@ -12,6 +12,17 @@
 
 using namespace FluidCore;
 
+void testNoteMatching() {
+    WorkspaceModel model("notes");
+    const std::string body = "İmplant açısı\n\nΔσ ≤ 40 MPa #mesh";
+    model.insert(ExcerptCardNode::makeNote("note", {10, 20, 320, 120}, body));
+    auto hits = WorkspaceSearchEngine::search(model, "açısı");
+    assert(hits.size() == 1 && hits.front().snippet == body);
+    assert(hits.front().title == "Personal note" && hits.front().bounds.y == 20);
+    auto tags = WorkspaceSearchEngine::search(model, "#mesh");
+    assert(tags.size() == 1 && tags.front().title == "Personal note");
+}
+
 void testTextSnippetMatching() {
     WorkspaceModel model("test-proj");
 
@@ -179,6 +190,7 @@ void testFluidCoreEngineIntegration() {
 
 int main() {
     std::cout << "Running WorkspaceSearchEngineTest...\n";
+    testNoteMatching();
     testTextSnippetMatching();
     testExplicitTagsAndInlineHashtags();
     testCardStackHierarchicalSearch();

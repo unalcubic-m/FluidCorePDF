@@ -140,6 +140,25 @@ int main() {
                       "getStackTitle returns updated custom title");
     api.removeNode(stackId);
 
+    // Notes retain their editable width and height when dragged across a PDF excerpt.
+    {
+        FluidCoreEngine canvas("notes");
+        const Rectangle cropBounds{600, 50, 280, 115};
+        const Rectangle noteBounds{-100, 85, 300, 150};
+        canvas.insertNode(std::make_unique<ExcerptCardNode>("crop", cropBounds, "paper", 1,
+                                                            Rectangle{0, 0, 1, 1}, "", true));
+        canvas.insertNode(ExcerptCardNode::makeNote("note", noteBounds, "μ = 0.25"));
+        failures += check(canvas.solveSnap(cropBounds, 16, "note").type != SnapType::StackMerge,
+                          "notes don't merge with underlying crops");
+        failures += check(canvas.solveSnap(noteBounds, 16, "crop").type != SnapType::StackMerge,
+                          "crops don't merge with underlying notes");
+        auto nearCrop = canvas.solveSnap({305, 60, 300, 150}, 16, "note");
+        failures += check(nearCrop.type == SnapType::MagneticSnap && nearCrop.snappedBounds.x == 300,
+                          "notes still snap to crop edges");
+        failures += check(canvas.solveSnap(cropBounds, 16).type == SnapType::StackMerge,
+                          "ordinary excerpt merging still works");
+    }
+
     api.openProject("/tmp/nonexistent.ltproj");
     api.saveProject();
     failures += check(api.executeSearch("query").empty(), "search stub empty (M5)");
@@ -154,6 +173,11 @@ int main() {
         std::string openErr;
         bool opened = saveEngine.projectStore().openProject(tempProj, &openErr);
         failures += check(opened, "openProject in tempProj succeeded");
+
+        saveEngine.insertNode(ExcerptCardNode::makeNote("note", {50, 300, 250, 150}, "Note"));
+        failures += check(saveEngine.saveProjectWithError(&openErr) &&
+                              saveEngine.projectStore().listDocuments().empty(),
+                          "notes can be saved without registering a document");
 
         // Insert an ExcerptCardNode with unregistered docId
         auto excerptCard = std::make_unique<ExcerptCardNode>(

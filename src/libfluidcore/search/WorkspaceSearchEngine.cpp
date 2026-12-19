@@ -76,6 +76,9 @@ void searchNode(const WorkspaceNode* node, const std::string& topLevelId,
 
     // 1. ExcerptCardNode search
     if (const auto* excerpt = dynamic_cast<const ExcerptCardNode*>(node)) {
+        const auto title = excerpt->isNote()
+                               ? "Personal note"
+                               : "Excerpt (p. " + std::to_string(excerpt->sourcePageNo() + 1) + ")";
         // Tag matching
         bool tagMatched = false;
         for (const auto& tag : excerpt->tags()) {
@@ -84,7 +87,7 @@ void searchNode(const WorkspaceNode* node, const std::string& topLevelId,
                 WorkspaceMatch match;
                 match.nodeId = excerpt->id();
                 match.topLevelNodeId = topLevelId;
-                match.title = "Excerpt (p. " + std::to_string(excerpt->sourcePageNo() + 1) + ")";
+                match.title = title;
                 match.snippet = "#" + tag;
                 match.target = MatchTarget::Tag;
                 match.bounds = bounds;
@@ -105,8 +108,7 @@ void searchNode(const WorkspaceNode* node, const std::string& topLevelId,
                     WorkspaceMatch match;
                     match.nodeId = excerpt->id();
                     match.topLevelNodeId = topLevelId;
-                    match.title =
-                        "Excerpt (p. " + std::to_string(excerpt->sourcePageNo() + 1) + ")";
+                    match.title = title;
                     match.snippet = "#" + tag;
                     match.target = MatchTarget::Tag;
                     match.bounds = bounds;
@@ -126,7 +128,7 @@ void searchNode(const WorkspaceNode* node, const std::string& topLevelId,
                 WorkspaceMatch match;
                 match.nodeId = excerpt->id();
                 match.topLevelNodeId = topLevelId;
-                match.title = "Excerpt (p. " + std::to_string(excerpt->sourcePageNo() + 1) + ")";
+                match.title = title;
                 match.snippet = excerpt->textSnippet();
                 match.target = MatchTarget::TextSnippet;
                 match.bounds = bounds;

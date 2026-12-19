@@ -1,14 +1,83 @@
 #include "undo/WorkspaceCommands.h"
 
+#include "undo/UndoStack.h"
 #include "workspace/CanvasStrokeNode.h"
 #include "workspace/ExcerptCardNode.h"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace FluidCore {
+
+namespace {
+
+// Notes can contain long pasted passages. Include the body in undo capacity accounting.
+std::size_t savedNodeBytes(const WorkspaceNode* node) {
+    if (const auto* card = dynamic_cast<const ExcerptCardNode*>(node)) {
+        return sizeof(*card) + card->textSnippet().capacity();
+    }
+    return node ? 256 : 0;
+}
+
+// Extraction dissolves a stack with at most one remaining direct child.
+bool dissolvesAfterExtraction(const CardStackNode& stack, const std::string& childId) {
+    return stack.childCount() <= 1 || (stack.childCount() == 2 && stack.findChild(childId));
+}
+
+} // namespace
+
+bool extractChildWithEdges(UndoStack& history, WorkspaceModel& model, GraphTopology& graph,
+                           const std::string& stackId, const std::string& childId, Point dropPos) {
+    const auto* stack = dynamic_cast<const CardStackNode*>(model.find(stackId));
+    if (!stack)
+        return false;
+    auto action = std::make_unique<CompoundCommand>("Extract Child Card");
+    if (dissolvesAfterExtraction(*stack, childId)) {
+        for (const auto& id : graph.connectedEdgeIds(stackId))
+            action->addCommand(std::make_unique<RemoveEdgeCommand>(graph, id));
+    }
+    action->addCommand(std::make_unique<ExtractChildCommand>(model, stackId, childId, dropPos));
+    return history.pushAndExecute(std::move(action));
+}
+
+bool deleteNodeWithEdges(UndoStack& history, WorkspaceModel& model, GraphTopology& graph,
+                         const std::string& nodeId) {
+    const auto* node = model.findRecursive(nodeId);
+    if (!node)
+        return false;
+
+    auto action = std::make_unique<CompoundCommand>("Delete Node");
+    std::unordered_set<std::string> edges;
+    auto collect = [&](const std::string& id) {
+        for (const auto& edge : graph.connectedEdgeIds(id))
+            edges.insert(edge);
+    };
+    if (!model.find(nodeId)) {
+        const auto* parent = model.stackContainingNode(nodeId);
+        if (!parent)
+            return false;
+        action->addCommand(std::make_unique<ExtractChildCommand>(
+            model, parent->id(), nodeId, model.positionOf(nodeId)));
+        if (dissolvesAfterExtraction(*parent, nodeId))
+            collect(parent->id());
+    }
+    auto visit = [&](auto&& self, const WorkspaceNode& current) -> void {
+        collect(current.id());
+        if (const auto* stack = dynamic_cast<const CardStackNode*>(&current)) {
+            for (const auto& child : stack->children())
+                self(self, *child);
+        }
+    };
+    visit(visit, *node);
+    for (const auto& id : edges)
+        action->addCommand(std::make_unique<RemoveEdgeCommand>(graph, id));
+    action->addCommand(std::make_unique<RemoveNodeCommand>(model, nodeId));
+    return history.pushAndExecute(std::move(action));
+}
 
 // --- MoveNodeCommand ---
 
@@ -68,6 +137,44 @@ bool ResizeNodeCommand::redo() {
 
 std::size_t ResizeNodeCommand::estimatedSizeBytes() const {
     return sizeof(*this) + m_nodeId.capacity();
+}
+
+// --- EditNoteCommand ---
+
+EditNoteCommand::EditNoteCommand(WorkspaceModel& model, std::string nodeId, std::string text,
+                                 double height, Color color)
+    : m_model(model), m_nodeId(std::move(nodeId)), m_after{std::move(text), height, color} {}
+
+bool EditNoteCommand::apply(const NoteState& state, NoteState* previous) {
+    // Undoing a deletion reinstates a clone. Resolve by ID on every transition.
+    auto* card = dynamic_cast<ExcerptCardNode*>(m_model.findRecursive(m_nodeId));
+    if (!card || !card->isNote() || !std::isfinite(state.height) || state.height <= 0.0) {
+        return false;
+    }
+    auto bounds = card->bounds();
+    if (previous) {
+        *previous = {card->textSnippet(), bounds.h, card->color()};
+    }
+    card->setTextSnippet(state.text);
+    card->setColor(state.color);
+    if (bounds.h == state.height) {
+        return true;
+    }
+    bounds.h = state.height;
+    card->setBounds(bounds);
+    if (m_model.updateBounds(m_nodeId)) {
+        return true;
+    }
+    // Only the top-level container has a spatial index entry.
+    if (auto* stack = m_model.stackContainingNode(m_nodeId)) {
+        stack->recalculateLayout();
+        return m_model.updateBounds(stack->id());
+    }
+    return false;
+}
+
+std::size_t EditNoteCommand::estimatedSizeBytes() const {
+    return sizeof(*this) + m_nodeId.capacity() + m_before.text.capacity() + m_after.text.capacity();
 }
 
 // --- InsertNodeCommand ---
@@ -133,7 +240,7 @@ bool InsertNodeCommand::redo() {
 }
 
 std::size_t InsertNodeCommand::estimatedSizeBytes() const {
-    return sizeof(*this) + m_nodeId.capacity() + 256;
+    return sizeof(*this) + m_nodeId.capacity() + savedNodeBytes(m_nodeTemplate.get());
 }
 
 // --- RemoveNodeCommand ---
@@ -165,7 +272,7 @@ bool RemoveNodeCommand::redo() {
 }
 
 std::size_t RemoveNodeCommand::estimatedSizeBytes() const {
-    return sizeof(*this) + m_nodeId.capacity() + (m_savedNode ? 256 : 0);
+    return sizeof(*this) + m_nodeId.capacity() + savedNodeBytes(m_savedNode.get());
 }
 
 // --- StackMergeCommand ---
@@ -265,8 +372,6 @@ bool ExtractChildCommand::execute() {
         return false;
     }
 
-    m_savedChild = child->clone();
-
     if (auto* excerpt = dynamic_cast<ExcerptCardNode*>(child.get())) {
         excerpt->setPosition(m_dropPos.x, m_dropPos.y);
     } else if (auto* childStack = dynamic_cast<CardStackNode*>(child.get())) {
@@ -284,28 +389,19 @@ bool ExtractChildCommand::execute() {
 }
 
 bool ExtractChildCommand::undo() {
-    m_model.remove(m_childId);
-
-    if (m_stackWasDissolved) {
-        if (m_savedStack) {
-            const auto* savedStackPtr = dynamic_cast<const CardStackNode*>(m_savedStack.get());
-            if (savedStackPtr) {
-                for (const auto& c : savedStackPtr->children()) {
-                    m_model.remove(c->id());
-                }
-            }
-            m_model.insert(m_savedStack->clone());
-        }
-        return true;
-    } else {
-        auto* stack = dynamic_cast<CardStackNode*>(m_model.find(m_stackId));
-        if (stack && m_savedChild) {
-            stack->addChild(m_savedChild->clone());
-            m_model.updateBounds(m_stackId);
-            return true;
-        }
+    const auto* saved = dynamic_cast<const CardStackNode*>(m_savedStack.get());
+    if (!saved)
         return false;
+    m_model.remove(m_childId);
+    if (m_stackWasDissolved) {
+        for (const auto& child : saved->children()) {
+            m_model.remove(child->id());
+        }
+    } else {
+        m_model.remove(m_stackId);
     }
+    // Restore the original order and nesting so connector endpoints return to their positions.
+    return !m_model.insert(saved->clone()).empty();
 }
 
 bool ExtractChildCommand::redo() {
@@ -371,8 +467,11 @@ CreateInkLinkCommand::CreateInkLinkCommand(GraphTopology& graph, GraphEdge edge)
     : m_graph(graph), m_edge(std::move(edge)), m_edgeId(m_edge.id) {}
 
 bool CreateInkLinkCommand::execute() {
-    if (!m_edgeId.empty() && m_graph.findEdge(m_edgeId).has_value()) {
-        return true;
+    // addEdge updates the existing style or promotes a reverse link in place.
+    m_previousEdge = m_graph.findEdgeBetween(m_edge.sourceNodeId, m_edge.targetNodeId);
+    if (!m_edgeId.empty() && m_graph.findEdge(m_edgeId) &&
+        (!m_previousEdge || m_previousEdge->id != m_edgeId)) {
+        return false;
     }
     m_edgeId = m_graph.addEdge(m_edge);
     m_edge.id = m_edgeId;
@@ -380,10 +479,10 @@ bool CreateInkLinkCommand::execute() {
 }
 
 bool CreateInkLinkCommand::undo() {
-    if (m_edgeId.empty()) {
+    if (!m_graph.removeEdge(m_edgeId)) {
         return false;
     }
-    return m_graph.removeEdge(m_edgeId);
+    return !m_previousEdge || m_graph.addEdge(*m_previousEdge) == m_edgeId;
 }
 
 bool CreateInkLinkCommand::redo() {
@@ -391,8 +490,12 @@ bool CreateInkLinkCommand::redo() {
 }
 
 std::size_t CreateInkLinkCommand::estimatedSizeBytes() const {
-    return sizeof(*this) + m_edgeId.capacity() + m_edge.sourceNodeId.capacity() +
-           m_edge.targetNodeId.capacity() + m_edge.label.capacity();
+    auto storage = [](const GraphEdge& edge) {
+        return edge.id.capacity() + edge.sourceNodeId.capacity() + edge.targetNodeId.capacity() +
+               edge.label.capacity();
+    };
+    return sizeof(*this) + m_edgeId.capacity() + storage(m_edge) +
+           (m_previousEdge ? storage(*m_previousEdge) : 0);
 }
 
 // --- RemoveEdgeCommand ---

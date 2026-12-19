@@ -6,9 +6,20 @@
 #include "workspace/WorkspaceModel.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace FluidCore {
+
+class UndoStack;
+
+// Delete a node (including any children) and its incident edges as one undoable action.
+bool deleteNodeWithEdges(UndoStack& history, WorkspaceModel& model, GraphTopology& graph,
+                         const std::string& nodeId);
+
+// Keep child links during a drag, removing only links to a dissolved stack.
+bool extractChildWithEdges(UndoStack& history, WorkspaceModel& model, GraphTopology& graph,
+                           const std::string& stackId, const std::string& childId, Point dropPos);
 
 // Command representing moving a WorkspaceNode to a new (x, y) origin.
 class MoveNodeCommand : public Command {
@@ -55,6 +66,34 @@ class ResizeNodeCommand : public Command {
     std::string m_nodeId;
     Rectangle m_oldBounds;
     Rectangle m_newBounds;
+};
+
+// A committed edit includes the height calculated by the frontend's text layout.
+class EditNoteCommand final : public Command {
+  public:
+    EditNoteCommand(WorkspaceModel& model, std::string nodeId, std::string text, double height,
+                    Color color);
+
+    bool execute() override { return apply(m_after, &m_before); }
+    bool undo() override { return apply(m_before); }
+    bool redo() override { return apply(m_after); }
+
+    std::string description() const override { return "Edit Note"; }
+    std::size_t estimatedSizeBytes() const override;
+
+  private:
+    struct NoteState {
+        std::string text;
+        double height = 0.0;
+        Color color;
+    };
+
+    bool apply(const NoteState& state, NoteState* previous = nullptr);
+
+    WorkspaceModel& m_model;
+    std::string m_nodeId;
+    NoteState m_before;
+    NoteState m_after;
 };
 
 // Command representing inserting a WorkspaceNode into the spatial scene graph.
@@ -142,7 +181,6 @@ class ExtractChildCommand : public Command {
     Point m_dropPos;
     bool m_stackWasDissolved = false;
     std::unique_ptr<WorkspaceNode> m_savedStack;
-    std::unique_ptr<WorkspaceNode> m_savedChild;
 };
 
 // Command representing toggling or setting collapsed state of a CardStackNode.
@@ -184,6 +222,7 @@ class CreateInkLinkCommand : public Command {
   private:
     GraphTopology& m_graph;
     GraphEdge m_edge;
+    std::optional<GraphEdge> m_previousEdge;
     std::string m_edgeId;
 };
 

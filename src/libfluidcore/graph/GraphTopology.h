@@ -31,6 +31,8 @@ class GraphTopology {
                         ArrowStyle arrowStyle = ArrowStyle::SharpTriangle,
                         const std::string& label = "");
 
+    // IDs of unrecognized records are still in use in the project database.
+    void reserveEdgeId(const std::string& edgeId);
     bool removeEdge(const std::string& edgeId);
 
     // Cascading removal: removes all edges where nodeId is source or target.

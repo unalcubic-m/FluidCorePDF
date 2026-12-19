@@ -51,7 +51,7 @@ SnapResult PhysicsSolver::solveSnap(const Rectangle& dragBounds,
     const CandidateTarget* bestMergeTarget = nullptr;
 
     for (const auto& cand : candidates) {
-        if (!ignoreId.empty() && cand.id == ignoreId) {
+        if (!cand.allowStackMerge || (!ignoreId.empty() && cand.id == ignoreId)) {
             continue;
         }
         const double overlap = calculateOverlapRatio(dragBounds, cand.bounds);

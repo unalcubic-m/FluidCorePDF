@@ -214,7 +214,63 @@ void testNodeAndGraphRehydration() {
     auto stackResults = loadStore.executeSearch("Quantum Stack");
     assert(!stackResults.empty());
 
+    // Extend this schema-v1 project without touching its PDF anchors or existing edge.
+    const std::string body = "  ğ Ğ ü Ü ş Ş ı İ ö Ö ç Ç\n\nμ σ Δ ± ° × α β ≤ ≥ → N·cm MPa\n";
+    const Rectangle noteBounds{-115.5, 205.5, 314.75, 180};
+    auto note = ExcerptCardNode::makeNote("note", noteBounds, body, {210, 228, 245, 255}, 1234);
+    note->addTag("FEA");
+    loadedModel.insert(std::move(note));
+    loadedModel.insert(ExcerptCardNode::makeNote("other", {280, 250, 360, 86}, "Initial"));
+    auto noteEdge = loadedGraph.addEdge("note", "card-1");
+    auto nestedEdge = loadedGraph.addEdge("card-3", "note");
+    auto pairEdge = loadedGraph.addEdge("note", "other");
+    assert(loadStore.saveProject(loadedModel, loadedGraph, loadedDocs, &err));
+
+    auto* edit = dynamic_cast<ExcerptCardNode*>(loadedModel.find("other"));
+    assert(edit);
+    edit->setTextSnippet("Updated\n\ntext");
+    assert(loadStore.saveProject(loadedModel, loadedGraph, loadedDocs, &err));
+    assert(loadStore.executeSearch("Initial").empty());
+    auto resultsAfterEdit = loadStore.executeSearch("Updated");
+    assert(resultsAfterEdit.size() == 1 && resultsAfterEdit[0].entityType == "TEXT_BOX");
+    assert(resultsAfterEdit[0].pageIndex == -1);
     loadStore.closeProject();
+
+    assert(loadStore.openProject(testDir, &err));
+    WorkspaceModel restored("proj-rehydrate");
+    GraphTopology restoredGraph;
+    std::vector<DocumentRecord> restoredDocs;
+    assert(loadStore.rehydrate(restored, restoredGraph, restoredDocs, &err));
+    assert(restoredDocs == loadedDocs && loadStore.metadata().schemaVersion == 1);
+    auto* restoredNote = dynamic_cast<ExcerptCardNode*>(restored.find("note"));
+    assert(restoredNote && restoredNote->isNote() && restoredNote->sourceDocId().empty());
+    assert(restoredNote->textSnippet() == body && restoredNote->creationTimestamp() == 1234);
+    assert(restoredNote->color().r == 210 && restoredNote->color().g == 228 &&
+           restoredNote->color().b == 245 && restoredNote->hasTag("FEA"));
+    assert(restoredNote->bounds().x == noteBounds.x && restoredNote->bounds().y == noteBounds.y &&
+           restoredNote->bounds().w == noteBounds.w && restoredNote->bounds().h == noteBounds.h);
+    auto* other = dynamic_cast<ExcerptCardNode*>(restored.find("other"));
+    assert(other && other->isNote() && other->textSnippet() == "Updated\n\ntext");
+    auto* pdf = dynamic_cast<ExcerptCardNode*>(restored.find("card-1"));
+    assert(pdf && !pdf->isNote() && pdf->sourceDocId() == "doc-1" && pdf->sourcePageNo() == 3);
+    assert(restoredGraph.edgeCount() == 4);
+    assert(restoredGraph.findEdge("edge-1-2")->label == "proves");
+    assert(restoredGraph.findEdge(nestedEdge)->targetNodeId == "note");
+    assert(restoredGraph.findEdge(pairEdge)->targetNodeId == "other");
+    auto afterReload = restoredGraph.addEdge("card-2", "other");
+    assert(!afterReload.empty() && restoredGraph.edgeCount() == 5);
+    assert(restoredGraph.findEdge(noteEdge)->sourceNodeId == "note");
+    loadStore.closeProject();
+
+    sqlite3* db = nullptr;
+    assert(sqlite3_open((testDir + "/project.db").c_str(), &db) == SQLITE_OK);
+    sqlite3_stmt* anchors = nullptr;
+    assert(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM source_anchors;", -1, &anchors,
+                              nullptr) == SQLITE_OK);
+    assert(sqlite3_step(anchors) == SQLITE_ROW && sqlite3_column_int(anchors, 0) == 3);
+    sqlite3_finalize(anchors);
+    sqlite3_close(db);
+
     std::filesystem::remove_all(testDir, ec);
     std::cout << "  Passed!\n";
 }
@@ -408,10 +464,9 @@ void testUnrecognizedNodeTypeSafety() {
         "VALUES ('corrupt-node-1', 'proj-safety', 'STICKY_NOTE', 100, 100, 200, 200, 1000, 1000);"
         "INSERT INTO graph_edges (edge_id, project_id, source_node_id, target_node_id, edge_type, "
         "edge_kind, direction, color, stroke_width, arrow_style, created_at) "
-        "VALUES ('edge-to-corrupt', 'proj-safety', 'card-valid', 'corrupt-node-1', 'INK_LINK', "
+        "VALUES ('edge-1', 'proj-safety', 'card-valid', 'corrupt-node-1', 'INK_LINK', "
         "'GENERIC', 0, 0, 1.0, 0, 1000);"
-        // Path B: Unhandled child node inside stack-valid (TEXT_BOX is valid in DDL, but unhandled
-        // in instantiateNode)
+        // Path B: Legacy TEXT_BOX placeholder with no body inside stack-valid.
         "INSERT INTO workspace_nodes (node_id, project_id, node_type, pos_x, pos_y, width, height, "
         "parent_stack_id, created_at, updated_at) "
         "VALUES ('corrupt-child-1', 'proj-safety', 'TEXT_BOX', 310, 190, 200, 40, 'stack-valid', "
@@ -464,7 +519,24 @@ void testUnrecognizedNodeTypeSafety() {
     assert(reStroke->stroke().tool == "pen");
     assert(reStroke->stroke().points.size() == 2);
 
+    // A new edge after reopening must not reuse an ID reserved by a skipped edge.
+    reModel.insert(ExcerptCardNode::makeNote("note", {300, 400, 320, 72}, "new note"));
+    const auto edge = reGraph.addEdge("card-valid", "note");
+    assert(!edge.empty() && edge != "edge-1");
+
+    // A save of the supported subset must not prune unreadable nodes or their links.
+    assert(verifyStore.saveProject(reModel, reGraph, reDocs, &err));
     verifyStore.closeProject();
+    assert(sqlite3_open((testDir + "/project.db").c_str(), &db) == SQLITE_OK);
+    sqlite3_stmt* retained = nullptr;
+    const char* countSql =
+        "SELECT (SELECT COUNT(*) FROM workspace_nodes WHERE node_id LIKE 'corrupt-%') + "
+        "(SELECT COUNT(*) FROM graph_edges WHERE edge_id = 'edge-1' "
+        "AND target_node_id = 'corrupt-node-1');";
+    assert(sqlite3_prepare_v2(db, countSql, -1, &retained, nullptr) == SQLITE_OK);
+    assert(sqlite3_step(retained) == SQLITE_ROW && sqlite3_column_int(retained, 0) == 3);
+    sqlite3_finalize(retained);
+    sqlite3_close(db);
     std::filesystem::remove_all(testDir, ec);
     std::cout << "  Passed!\n";
 }
