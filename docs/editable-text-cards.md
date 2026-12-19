@@ -48,6 +48,21 @@ SQLite schema v1 already allows `TEXT_BOX`. Its `workspace_nodes.title` holds th
 
 The project uses explicit save and a normal close prompt. Save clears the current undo history. There is no timed draft autosave. A forced exit can lose unsaved work. The canvas currently selects one card at a time. Notes align with other cards but stay out of automatic stacks, whose layout would override note width. Font rounding in GTK can shift a wrap point during editing at some zoom levels.
 
+## Try the AppImage on Linux Mint 22.3 Cinnamon
+
+Use the x86_64 AppImage attached to the fork's **Editable text cards** pre-release. A GitHub Actions build also produces a ZIP containing the AppImage and its SHA-256 file. Extract that ZIP first if you use a workflow artifact. The automatically generated **Source code** archives contain the C++ sources.
+
+Put the AppImage and its matching `.sha256` in a folder together and open that folder in a terminal. Substitute the exact filename if you downloaded a different build.
+
+```bash
+image=FluidCore-1.1.8-text-cards.1-x86_64.AppImage
+sha256sum -c "$image.sha256" && chmod +x "$image" && "./$image"
+```
+
+Alternatively, in Nemo, right-click the AppImage, open **Properties → Permissions**, allow execution as a program, then double-click it. If mounting fails because FUSE is unavailable, run `"./$image" --appimage-extract-and-run` in the same terminal. No administrator rights or installation are needed. The AppImage uses the desktop's fonts and SVG loader. On a minimal Ubuntu installation, the SVG loader is in `librsvg2-common`.
+
+Use a copy of any existing project for testing. Press **T**, click the canvas and type to check that you launched the feature build.
+
 ## Build and test on Linux Mint
 
 On Mint 22.3 Cinnamon x86_64, run these commands from the source checkout. The second package group enables the headless tests. Install it before configuring so CMake finds `xvfb-run`.

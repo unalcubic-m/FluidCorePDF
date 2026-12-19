@@ -17,7 +17,7 @@ cd "${PROJECT_ROOT}"
 
 BUILD_DIR="${PROJECT_ROOT}/build-linux"
 OUTPUT_DIR=""
-VERSION="1.1.6"
+VERSION="$(awk '$1 == "VERSION" { print $2; exit }' CMakeLists.txt)"
 APPDIR_ONLY=false
 
 while [[ $# -gt 0 ]]; do
@@ -54,13 +54,9 @@ if [[ -z "${OUTPUT_DIR}" ]]; then
 fi
 
 APP_BIN="${BUILD_DIR}/src/app/fluidcore_app"
-if [[ ! -f "${APP_BIN}" ]]; then
-    if [[ -f "${PROJECT_ROOT}/build/src/app/fluidcore_app" ]]; then
-        APP_BIN="${PROJECT_ROOT}/build/src/app/fluidcore_app"
-    else
-        echo "Error: fluidcore_app not found at ${APP_BIN}. Build the application first." >&2
-        exit 1
-    fi
+if [[ ! -x "${APP_BIN}" ]]; then
+    echo "Error: build the GTK application at ${APP_BIN} first." >&2
+    exit 1
 fi
 
 mkdir -p "${OUTPUT_DIR}"
@@ -79,6 +75,8 @@ mkdir -p "${APPDIR}/usr/share/glib-2.0/schemas"
 cp -p "${APP_BIN}" "${APPDIR}/usr/bin/fluidcore_app"
 chmod 755 "${APPDIR}/usr/bin/fluidcore_app"
 ln -sf fluidcore_app "${APPDIR}/usr/bin/fluidcore"
+
+install -Dm644 LICENSE "${APPDIR}/usr/share/doc/fluidcore/LICENSE"
 
 # 2. Desktop file and icons
 cp -p "${PROJECT_ROOT}/resources/linux/org.fluidcore.platform.desktop" "${APPDIR}/org.fluidcore.platform.desktop"
@@ -116,6 +114,12 @@ echo -e "\033[1;36m[FluidCore AppImage] Bundling required runtime shared librari
 # Excludelist regex: system base libraries that must be provided by host OS
 EXCLUDE_REGEX="^(libc|libm|libpthread|libdl|librt|ld-linux|libresolv|libnss|libutil|libX11|libX11-xcb|libxcb|libGL|libEGL|libGLX|libOpenGL|libdrm|libasound|libstdc\+\+|libgcc_s)\.so"
 
+DEPENDENCIES="$(ldd "${APP_BIN}")"
+if grep -q '=> not found' <<< "${DEPENDENCIES}"; then
+    echo "Unresolved dependencies in ${APP_BIN}:" >&2
+    grep '=> not found' <<< "${DEPENDENCIES}" >&2
+    exit 1
+fi
 LIBS_TO_COPY=()
 while IFS= read -r line; do
     # Parse ldd output: "libfoo.so.1 => /path/to/libfoo.so.1 (0x...)"
@@ -123,14 +127,26 @@ while IFS= read -r line; do
         LIB_PATH="${BASH_REMATCH[1]}"
         LIB_NAME="$(basename "${LIB_PATH}")"
 
-        if [[ ! "${LIB_NAME}" =~ ${EXCLUDE_REGEX} && -f "${LIB_PATH}" ]]; then
+        if [[ ! "${LIB_NAME}" =~ ${EXCLUDE_REGEX} ]]; then
             LIBS_TO_COPY+=("${LIB_PATH}")
         fi
     fi
-done < <(ldd "${APP_BIN}" 2>/dev/null || true)
+done <<< "${DEPENDENCIES}"
 
 if [[ ${#LIBS_TO_COPY[@]} -gt 0 ]]; then
-    cp -p -L "${LIBS_TO_COPY[@]}" "${APPDIR}/usr/lib/" 2>/dev/null || true
+    cp -p -L "${LIBS_TO_COPY[@]}" "${APPDIR}/usr/lib/"
+
+    # Carry Ubuntu/Debian package notices alongside the bundled libraries.
+    if command -v dpkg-query >/dev/null; then
+        mapfile -t LIB_FILES < <(realpath "${LIBS_TO_COPY[@]}")
+        while IFS= read -r pkg; do
+            notice="/usr/share/doc/${pkg}/copyright"
+            if [[ -f "$notice" ]]; then
+                install -Dm644 "$notice" "${APPDIR}/usr/share/doc/${pkg}/copyright"
+            fi
+        done < <(dpkg-query -S "${LIB_FILES[@]}" 2>/dev/null | cut -d: -f1 | sort -u)
+        cp -a /usr/share/common-licenses "${APPDIR}/usr/share/"
+    fi
 fi
 
 # 6. Create AppRun launcher trampoline
@@ -142,16 +158,14 @@ SELF=$(readlink -f "$0")
 HERE=${SELF%/*}
 
 export PATH="${HERE}/usr/bin:${HERE}/bin:${PATH}"
-export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-
-if [ -d "${HERE}/usr/share/glib-2.0/schemas" ]; then
-    export GSETTINGS_SCHEMA_DIR="${HERE}/usr/share/glib-2.0/schemas:${GSETTINGS_SCHEMA_DIR:-}"
-fi
 
 exec "${HERE}/usr/bin/fluidcore_app" "$@"
 EOF
 chmod 755 "${APPDIR}/AppRun"
+# AppImage runs as the person who downloaded it, independent of the build umask.
+chmod -R a+rX,go-w "${APPDIR}"
 
 echo -e "\033[1;32m[FluidCore AppImage] Intermediate AppDir staged successfully at ${APPDIR}\033[0m"
 
@@ -160,39 +174,27 @@ if [[ "${APPDIR_ONLY}" == true ]]; then
     exit 0
 fi
 
-# 7. Locate or download pinned appimagetool
-APPIMAGETOOL=""
+# 7. Pin both executables. Otherwise appimagetool fetches a moving runtime.
 TOOL_DIR="${BUILD_DIR}/tools"
 mkdir -p "${TOOL_DIR}"
-
-if command -v appimagetool >/dev/null 2>&1; then
-    APPIMAGETOOL="$(command -v appimagetool)"
-elif [[ -x "${TOOL_DIR}/appimagetool" ]]; then
-    APPIMAGETOOL="${TOOL_DIR}/appimagetool"
-elif command -v curl >/dev/null 2>&1; then
-    echo -e "\033[1;36m[FluidCore AppImage] Downloading pinned appimagetool to ${TOOL_DIR}...\033[0m"
-    # AppImage/appimagetool is the maintained successor. The old
-    # AppImage/AppImageKit asset is explicitly flagged "Obsolete version. DO NOT
-    # USE THIS VERSION ANYMORE" upstream and can be deleted without notice.
-    TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-    if curl -fsSL --retry 3 -o "${TOOL_DIR}/appimagetool" "${TOOL_URL}"; then
-        chmod +x "${TOOL_DIR}/appimagetool"
-        APPIMAGETOOL="${TOOL_DIR}/appimagetool"
+fetch_verified() {
+    local dest="$1" url="$2" sha="$3"
+    if [[ ! -f "$dest" ]] || ! printf '%s  %s\n' "$sha" "$dest" | sha256sum --check --status; then
+        curl --fail --location --silent --show-error --retry 3 "$url" -o "${dest}.part"
+        printf '%s  %s\n' "$sha" "${dest}.part" | sha256sum --check
+        mv "${dest}.part" "$dest"
     fi
-fi
+    chmod +x "$dest"
+}
 
-if [[ -z "${APPDIR}" || ! -d "${APPDIR}" ]]; then
-    echo "Error: AppDir staging directory missing at ${APPDIR}." >&2
-    exit 1
-fi
-
-if [[ -z "${APPIMAGETOOL}" || ! -x "${APPIMAGETOOL}" ]]; then
-    # Reaching here means we were asked for a real AppImage (the --appdir-only
-    # path already exited above), so failing to obtain the tool is fatal.
-    # Exiting 0 here would let a release publish without its AppImage.
-    echo "Error: appimagetool not found or failed to download. Install it, or re-run with --appdir-only to skip AppImage compression." >&2
-    exit 1
-fi
+APPIMAGETOOL="${TOOL_DIR}/appimagetool"
+RUNTIME="${TOOL_DIR}/runtime-x86_64"
+fetch_verified "${APPIMAGETOOL}" \
+    https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+    ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
+fetch_verified "${RUNTIME}" \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+    2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
 # 8. Compile standalone AppImage
 APPIMAGE_NAME="FluidCore-${VERSION}-x86_64.AppImage"
@@ -209,12 +211,14 @@ export VERSION
 # a `--version` capability probe cannot detect FUSE availability: it returns 0
 # unconditionally. Extract-and-run sidesteps FUSE entirely, which is required on
 # GitHub-hosted runners (no /dev/fuse) and inside containers/WSL.
-"${APPIMAGETOOL}" --appimage-extract-and-run --no-appstream "${APPDIR}" "${APPIMAGE_PATH}"
+"${APPIMAGETOOL}" --appimage-extract-and-run --runtime-file "${RUNTIME}" \
+    --no-appstream "${APPDIR}" "${APPIMAGE_PATH}"
 
 if [[ ! -f "${APPIMAGE_PATH}" ]]; then
     echo "Error: appimagetool did not produce ${APPIMAGE_PATH}" >&2
     exit 1
 fi
 
-chmod +x "${APPIMAGE_PATH}"
+chmod 755 "${APPIMAGE_PATH}"
+(cd "${OUTPUT_DIR}" && sha256sum "${APPIMAGE_NAME}" > "${APPIMAGE_NAME}.sha256")
 echo -e "\033[1;32m[FluidCore AppImage] Successfully generated ${APPIMAGE_PATH} ($(du -h "${APPIMAGE_PATH}" | awk '{print $1}'))\033[0m"
