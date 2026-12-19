@@ -1,0 +1,57 @@
+name: Editable text cards AppImage
+
+on:
+  push:
+    branches: [feature/editable-text-cards]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mint-appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Linux Mint 22.x x86_64
+    # Mint 22.x is based on Ubuntu 24.04. Keep the build on the same glibc baseline.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install build, packaging and GUI test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libgtk-3-dev libpoppler-glib-dev \
+            libcairo2-dev libsqlite3-dev zlib1g-dev squashfs-tools desktop-file-utils file \
+            ca-certificates curl xvfb xauth xdotool dbus-daemon python3-gi gir1.2-gtk-3.0 \
+            python3-reportlab fonts-dejavu-core adwaita-icon-theme librsvg2-common at-spi2-core
+      - name: Build and test the GTK application
+        run: |
+          # Keep assertions active in the optimized build for the C++ tests.
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE=-O2 -DFLUIDCORE_BUILD_APP=ON
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure --timeout 300
+      - name: Package and verify the AppImage
+        run: |
+          version="$(awk '$1 == "VERSION" { print $2; exit }' CMakeLists.txt)"
+          bash ops/scripts/package-appimage.sh --build-dir build \
+            --version "${version}-text-cards.${GITHUB_SHA:0:8}"
+          (cd build/dist && sha256sum --check ./*.AppImage.sha256)
+      - name: Open a PDF, edit notes, save and reopen using the AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: /usr/bin/python3 ops/scripts/test-editable-text-cards.py build/dist/*.AppImage
+      - uses: actions/upload-artifact@v6
+        with:
+          name: FluidCore-text-cards-x86_64
+          path: |
+            build/dist/*.AppImage
+            build/dist/*.AppImage.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
