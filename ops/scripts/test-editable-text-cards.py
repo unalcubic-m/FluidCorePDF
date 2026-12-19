@@ -153,7 +153,12 @@ def read_project(project, *, with_excerpt=False):
     assert all(not a["doc_id"].startswith("assets/images/") for a in anchors.values())
     assert len(edges) == len(targets)
     assert {tuple(e)[1:] for e in edges} == {(note["node_id"], target) for target in targets}
-    assert abs(pasted["pos_x"] - 127) < 4  # pointer at x=728, canvas starts at 601
+    # GTK sizes the reader pane differently with different system fonts.
+    # Compare positions relative to the pointer paste at (728, 650) at 1x.
+    # Both cards must have moved by their drag deltas before the paste.
+    for card, x, y in ((note, 1090 + 40, 250 + 104), (crop, 665 - 28, 205 + 63)):
+        assert abs(card["pos_x"] - pasted["pos_x"] - (x - 728)) < 4
+        assert abs(card["pos_y"] - pasted["pos_y"] - (y - 650)) < 4
     return note, crop, next(e for e in edges if e["target_node_id"] == crop["node_id"])
 
 
@@ -253,7 +258,8 @@ def launch(app, source):
         display = Gdk.Display.get_default()
         GdkX11.X11Window.foreign_new_for_display(display, int(win)).destroy()
         display.sync()
-        assert proc.wait(timeout=8) == 0
+        status = proc.wait(timeout=8)
+        assert status == 0, (status, Path(source.stem + ".log").read_text()[-2000:])
     except Exception:
         capture(source.stem + "-failed")
         raise
@@ -273,7 +279,6 @@ def main():
         create(win, pdf)
     before, crop, edge = read_project(project)
     assert before["title"] == HEADING + "\n" + EXPLANATION, before["title"]
-    assert before["pos_x"] > 510 and crop["pos_x"] < 50  # both drags committed
     with launch(sys.argv[1], project):
         revise(before, project)
     after, restored, link = read_project(project, with_excerpt=True)

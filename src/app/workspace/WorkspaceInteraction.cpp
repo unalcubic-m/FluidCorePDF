@@ -31,9 +31,11 @@ WorkspaceView* workspaceFor(GtkWidget* area) {
 }
 
 std::string selectionText(GtkSelectionData* data) {
-    // GTK assumes ISO-8859-1 for bare text/plain. Prefer valid UTF-8 from
-    // modern clients, leaving legacy encodings to GTK's normal conversion.
-    if (gtk_selection_data_get_target(data) == gdk_atom_intern_static_string("text/plain")) {
+    // GTK 3.24.41 on Mint does not recognize the uppercase UTF-8 target.
+    // Bare text/plain can also contain UTF-8 despite GTK assuming Latin-1.
+    const auto target = gtk_selection_data_get_target(data);
+    if (target == gdk_atom_intern_static_string("text/plain") ||
+        target == gdk_atom_intern_static_string("text/plain;charset=UTF-8")) {
         auto* bytes = reinterpret_cast<const char*>(gtk_selection_data_get_data(data));
         const int length = gtk_selection_data_get_length(data);
         if (bytes && length > 0 && g_utf8_validate(bytes, length, nullptr))
@@ -734,7 +736,8 @@ void WorkspaceInteraction::handleExcerptDrop(WorkspaceState& state, FluidCore::F
     }
 
     // 4. External text is a personal note, without a source anchor.
-    if (gtk_targets_include_text(&target, 1)) {
+    if (gtk_targets_include_text(&target, 1) ||
+        target == gdk_atom_intern_static_string("text/plain;charset=UTF-8")) {
         const bool inserted = insertNote(state, api, dropWorld, selectionText(data),
                                          wsView ? &wsView->undoStack() : nullptr);
         if (area)

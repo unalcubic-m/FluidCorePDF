@@ -2959,6 +2959,15 @@ void onActivate(GtkApplication* app, gpointer userData) {
         G_OBJECT(app), "app-view-context", viewCtx,
         +[](gpointer data) { delete static_cast<AppViewContext*>(data); });
 
+    // The application owns the panes beyond the window's lifetime. Clearing
+    // either undo stack during teardown must not touch destroyed GTK controls.
+    g_signal_connect(window, "destroy",
+                     G_CALLBACK(+[](GtkWidget*, gpointer data) {
+                         auto* ctx = static_cast<AppViewContext*>(data);
+                         ctx->pane->undoStack().setChangeListener({});
+                         ctx->workspace->undoStack().setChangeListener({});
+                     }), viewCtx);
+
     // A close request must go through the same commit / save / discard path
     // as switching projects. Cancelling either dialog leaves the window open.
     g_signal_connect(window, "delete-event",

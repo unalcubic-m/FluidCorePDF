@@ -156,6 +156,10 @@ WorkspaceView::WorkspaceView(FluidCore::FluidCoreAPI& api) : m_api(api) {
     gtk_drag_dest_set(m_area, GTK_DEST_DEFAULT_ALL, dropTargets, G_N_ELEMENTS(dropTargets),
                       GDK_ACTION_COPY);
     gtk_drag_dest_add_text_targets(m_area);
+    auto* targets = gtk_drag_dest_get_target_list(m_area);
+    const auto upperUtf8 = gdk_atom_intern_static_string("text/plain;charset=UTF-8");
+    if (!gtk_target_list_find(targets, upperUtf8, nullptr))
+        gtk_target_list_add(targets, upperUtf8, 0, 4);
 
     g_signal_connect(m_area, "drag-data-received",
                      G_CALLBACK(WorkspaceView::dragDataReceivedCallback), this);
